@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["members/support"]
-# "members/ir"
+members = ["members/support", "members/ir"]
+
 [workspace.dependencies]
 vanad_support = { package = "support", path = "members/support" }

@@ -1,0 +1,11 @@
+[package]
+name = "ir"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+intrusive-collections = "0.10.3"
+pin-init = "0.2.0"
+vanad_support.workspace = true
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+bumpalo = "3.20.4"
