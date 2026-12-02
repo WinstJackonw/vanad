@@ -1,3 +1,5 @@
+pub mod ops;
+
 use std::ptr::NonNull;
 
 use vanad_support::trailing::{Trailing, slice_from};
