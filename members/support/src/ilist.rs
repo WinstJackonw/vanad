@@ -397,33 +397,24 @@ where
         Ok(node)
     }
 
-    pub unsafe fn remove(
-        &mut self,
-        node: NonNull<L::Node>,
-    ) -> Result<(T::Owner, T::Data), ListError<T::Error>> {
-        unsafe {
-            let node = self.list.remove_raw(node);
-        }
-
-        let owner = unsafe { self.traits.alloc().from_raw(node) };
+    pub unsafe fn remove(&mut self, node: NonNull<L::Node>) -> (T::Owner, T::Data) {
+        let node = unsafe { self.list.remove_raw(node) };
 
         let data = self.traits.callbacks_mut().remove_node_from_list(node);
 
-        Ok((owner, data))
+        let owner = unsafe { self.traits.alloc().from_raw(node) };
+
+        (owner, data)
     }
 
-    pub unsafe fn erase(&mut self, node: NonNull<L::Node>) -> Result<(), ListError<T::Error>> {
-        unsafe {
-            let node = self.list.remove_raw(node);
-        }
+    pub unsafe fn erase(&mut self, node: NonNull<L::Node>) {
+        let node = unsafe { self.list.remove_raw(node) };
 
         self.traits.callbacks_mut().remove_node_from_list(node);
 
         unsafe {
             self.traits.alloc().delete_node(node);
         }
-
-        Ok(())
     }
 
     pub fn clear(&mut self) {
