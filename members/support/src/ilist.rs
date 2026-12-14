@@ -112,13 +112,24 @@ pub unsafe trait IntrusiveList {
 
     fn iter(&self) -> impl Iterator<Item = &Self::Node> + '_;
 
+    fn front(&self) -> Option<&Self::Node>;
+
+    fn back(&self) -> Option<&Self::Node>;
+
+    unsafe fn prev(&self, node: NonNull<Self::Node>) -> Option<&Self::Node>;
+    unsafe fn next(&self, node: NonNull<Self::Node>) -> Option<&Self::Node>;
+    unsafe fn push_front_raw(&mut self, node: NonNull<Self::Node>);
     unsafe fn push_back_raw(&mut self, node: NonNull<Self::Node>);
-
-    fn remove_raw(&mut self, node: NonNull<Self::Node>) -> Option<NonNull<Self::Node>>;
-
+    unsafe fn insert_before_raw(
+        &mut self,
+        position: NonNull<Self::Node>,
+        node: NonNull<Self::Node>,
+    );
+    unsafe fn insert_after_raw(&mut self, position: NonNull<Self::Node>, node: NonNull<Self::Node>);
+    unsafe fn remove_raw(&mut self, node: NonNull<Self::Node>) -> NonNull<Self::Node>;
     fn pop_front_raw(&mut self) -> Option<NonNull<Self::Node>>;
-
-    fn get(&self, node: NonNull<Self::Node>) -> Option<&Self::Node> {
+    fn pop_back_raw(&mut self) -> Option<NonNull<Self::Node>>;
+    fn find(&self, node: NonNull<Self::Node>) -> Option<&Self::Node> {
         self.iter().find(|n| NonNull::from(*n) == node)
     }
 }
@@ -165,27 +176,62 @@ where
         self.inner.iter()
     }
 
+    fn front(&self) -> Option<&N> {
+        self.inner.front().get()
+    }
+    fn back(&self) -> Option<&N> {
+        self.inner.back().get()
+    }
+
+    unsafe fn next(&self, node: NonNull<N>) -> Option<&N> {
+        let mut cursor = unsafe { self.inner.cursor_from_ptr(node.as_ptr()) };
+
+        cursor.move_next();
+        cursor.get()
+    }
+
+    unsafe fn prev(&self, node: NonNull<N>) -> Option<&N> {
+        let mut cursor = unsafe { self.inner.cursor_from_ptr(node.as_ptr()) };
+
+        cursor.move_prev();
+        cursor.get()
+    }
     unsafe fn push_back_raw(&mut self, node: NonNull<Self::Node>) {
         self.inner
             .push_back(unsafe { UnsafeRef::from_raw(node.as_ptr()) })
     }
 
-    fn remove_raw(&mut self, node: NonNull<Self::Node>) -> Option<NonNull<Self::Node>> {
-        let mut cursor = self.inner.front_mut();
+    unsafe fn insert_before_raw(&mut self, position: NonNull<N>, node: NonNull<N>) {
+        let mut cursor = unsafe { self.inner.cursor_mut_from_ptr(position.as_ptr()) };
 
-        while let Some(current) = cursor.get_ptr() {
-            if current == node {
-                let removed = cursor.remove()?;
+        cursor.insert_before(unsafe { UnsafeRef::from_raw(node.as_ptr()) });
+    }
 
-                return NonNull::new(UnsafeRef::into_raw(removed));
-            }
-            cursor.move_next()
-        }
-        None
+    unsafe fn insert_after_raw(&mut self, position: NonNull<N>, node: NonNull<N>) {
+        let mut cursor = unsafe { self.inner.cursor_mut_from_ptr(position.as_ptr()) };
+
+        cursor.insert_after(unsafe { UnsafeRef::from_raw(node.as_ptr()) });
+    }
+
+    unsafe fn remove_raw(&mut self, node: NonNull<Self::Node>) -> NonNull<Self::Node> {
+        let mut cursor = unsafe { self.inner.cursor_mut_from_ptr(node.as_ptr()) };
+
+        let removed = cursor.remove().unwrap();
+
+        NonNull::new(UnsafeRef::into_raw(removed)).unwrap()
     }
 
     fn pop_front_raw(&mut self) -> Option<NonNull<Self::Node>> {
         NonNull::new(UnsafeRef::into_raw(self.inner.pop_front()?))
+    }
+
+    unsafe fn push_front_raw(&mut self, node: NonNull<Self::Node>) {
+        self.inner
+            .push_front(unsafe { UnsafeRef::from_raw(node.as_ptr()) })
+    }
+
+    fn pop_back_raw(&mut self) -> Option<NonNull<Self::Node>> {
+        NonNull::new(UnsafeRef::into_raw(self.inner.pop_back()?))
     }
 }
 pub struct Node<T> {
@@ -322,10 +368,6 @@ where
         self.list.iter()
     }
 
-    pub fn get(&self, node: NonNull<L::Node>) -> Option<&L::Node> {
-        self.list.get(node)
-    }
-
     pub fn push_back(
         &mut self,
         owner: T::Owner,
@@ -355,11 +397,13 @@ where
         Ok(node)
     }
 
-    pub fn remove(
+    pub unsafe fn remove(
         &mut self,
         node: NonNull<L::Node>,
     ) -> Result<(T::Owner, T::Data), ListError<T::Error>> {
-        let node = self.list.remove_raw(node).ok_or(ListError::NotMember)?;
+        unsafe {
+            let node = self.list.remove_raw(node);
+        }
 
         let owner = unsafe { self.traits.alloc().from_raw(node) };
 
@@ -368,8 +412,10 @@ where
         Ok((owner, data))
     }
 
-    pub fn erase(&mut self, node: NonNull<L::Node>) -> Result<(), ListError<T::Error>> {
-        let node = self.list.remove_raw(node).ok_or(ListError::NotMember)?;
+    pub unsafe fn erase(&mut self, node: NonNull<L::Node>) -> Result<(), ListError<T::Error>> {
+        unsafe {
+            let node = self.list.remove_raw(node);
+        }
 
         self.traits.callbacks_mut().remove_node_from_list(node);
 
@@ -415,7 +461,7 @@ where
             return Err(ListError::AllocatorMismatch);
         }
 
-        if source.list.get(node).is_none() {
+        if source.list.find(node).is_none() {
             return Err(ListError::NotMember);
         }
 
@@ -424,9 +470,10 @@ where
             .validate_insert(source.traits.callbacks().data(node))
             .map_err(ListError::Callback)?;
 
-        let node = source.list.remove_raw(node).unwrap();
-
+        // TODO: Check safety
         unsafe {
+            let node = source.list.remove_raw(node);
+
             self.list.push_back_raw(node);
         }
 
