@@ -11,9 +11,12 @@ use hashbrown::HashMap;
 use pin_init::{Init, PinUninit, init_from_closure};
 use vanad_support::trailing::alloc_copy_with;
 
-use crate::ir::{
-    ArrayType, FixedVectorType, FunctionType, IntegerType, NamedType, PointerType, StructType, Ty,
-    Type,
+use crate::{
+    ir::{
+        ArrayType, FixedVectorType, FunctionType, IntegerType, NamedType, PointerType, StructType,
+        Ty, Type,
+    },
+    module::{Module, OperationAdapter, OperationList},
 };
 
 /// Owns canonical IR types and their backing storage.
@@ -59,7 +62,14 @@ use crate::ir::{
 /// ```
 pub struct Context {
     _pin: PhantomPinned,
-    arena: Bump,
+    pub(crate) arena: Bump,
+    // Type/Context can NOT tell whether a type belongs to a context
+    // Rust lifetime checker will check Ty and a Ty can hold a Ty from
+    // another context, though it can prevent drop/move. The type pointer
+    // will be interned and will dangle.
+    // However, The user can not fetch a dangling Ty directly. Even if a
+    // new Ty with same address is witnessed via old cache.
+    // TODO: The cache can refresh and return a valid Ty to user.
     integers: RefCell<HashMap<u32, Node>>,
     bytes: RefCell<HashMap<u32, Node>>,
     pointers: RefCell<HashMap<u32, Node>>,
@@ -270,6 +280,7 @@ impl Context {
                 &[],
                 |fields| {
                     Type::Named(NamedType {
+                        is_opaque: true,
                         name,
                         is_packed: false,
                         fields,
@@ -282,6 +293,33 @@ impl Context {
         self.publish(node)
     }
 
+    /// Create a distinct identified struct, including an identified empty body.
+    pub fn named_struct_ty<'a>(
+        &'a self,
+        name: &str,
+        children: &[Ty<'a>],
+        is_packed: bool,
+    ) -> Ty<'a> {
+        let name = self.arena.alloc_str(name);
+        let fields = children.iter().map(|ty| ty.0).collect::<Vec<_>>();
+        // The arena owns the name and node; the returned lifetime covers each child.
+        let node = unsafe {
+            alloc_copy_with(
+                |layout| Ok(self.arena.alloc_layout(layout)),
+                &fields,
+                |fields| {
+                    Type::Named(NamedType {
+                        name,
+                        is_opaque: false,
+                        is_packed,
+                        fields,
+                    })
+                },
+            )
+        }
+        .expect("cannot allocate identified struct");
+        self.publish(node)
+    }
     pub fn function_ty<'a>(&'a self, ret: Ty<'a>, args: &[Ty<'a>], vararg: bool) -> Ty<'a> {
         let key = (
             ret.0.cast(),
@@ -310,6 +348,14 @@ impl Context {
                 .expect("cannot allocate type")
             });
         self.publish(node)
+    }
+
+    pub fn create_module(&self, name: impl Into<Box<str>>) -> Module<'_> {
+        Module {
+            name: name.into(),
+            operations: OperationList::new(OperationAdapter::new()),
+            ctx: self,
+        }
     }
 }
 

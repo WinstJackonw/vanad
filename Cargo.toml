@@ -3,4 +3,5 @@ resolver = "3"
 members = ["members/support", "members/ir"]
 
 [workspace.dependencies]
+intrusive-collections = "0.10.3"
 vanad_support = { package = "support", path = "members/support" }

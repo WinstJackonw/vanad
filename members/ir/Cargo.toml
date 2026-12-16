@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 pin-init = "0.2.0"
+intrusive-collections.workspace = true
 vanad_support.workspace = true
 hashbrown = { version = "0.17", default-features = false, features = [
   "default-hasher",
