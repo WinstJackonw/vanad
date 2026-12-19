@@ -86,6 +86,7 @@ impl<'a> Block<'a> {
 #[derive(Clone)]
 pub struct Function<'ctx> {
     symbol: Symbol<'ctx>,
+    variadic: bool,
     pub(crate) return_type: Ty<'ctx>,
     pub(crate) attributes: FunctionAttributes<'ctx>,
     pub(crate) blocks: OwnedIlist<Block<'ctx>>,
@@ -118,6 +119,7 @@ impl<'a> Function<'a> {
         assert!(!blocks.is_empty(), "function requires an entry block");
         Self {
             symbol,
+            variadic: false,
             return_type,
             blocks,
             attributes,
@@ -137,12 +139,14 @@ impl<'a> Function<'a> {
     where
         'a: 'b,
     {
-        Function::from_parts(
+        let mut function = Function::from_parts(
             self.symbol,
             self.return_type,
             blocks,
             self.attributes.clone(),
-        )
+        );
+        function.variadic = self.variadic;
+        function
     }
 
     pub(crate) fn rebuild_single<'b>(
@@ -173,7 +177,16 @@ impl<'a> Function<'a> {
     /// Derive the signature from the current entry arguments.
     pub fn signature(&self) -> Ty<'a> {
         let params: Vec<_> = self.parameters().map(|arg| arg.ty()).collect();
-        self.context().function_ty(self.return_type, &params, false)
+        self.context()
+            .function_ty(self.return_type, &params, self.variadic)
+    }
+
+    pub fn is_variadic(&self) -> bool {
+        self.variadic
+    }
+
+    pub fn set_variadic(&mut self, variadic: bool) {
+        self.variadic = variadic;
     }
 
     pub fn entry(&self) -> &Block<'a> {

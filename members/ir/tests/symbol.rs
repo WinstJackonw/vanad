@@ -126,3 +126,114 @@ fn forward_call_is_checked_once_defined() {
             .contains("incompatible call to target")
     );
 }
+
+#[test]
+fn variadic_declaration_is_checked_and_can_be_defined() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let mut module = ctx.create_module("m");
+    let word = ctx.i32_ty();
+    let target = module.intern_symbol("target");
+    assert_eq!(
+        module.declare_function("target", ctx.function_ty(word, &[word], true)),
+        Ok(target)
+    );
+    let caller = module
+        .append_function("caller", word)
+        .unwrap()
+        .entry_block();
+    let arg = caller.append_argument(word).value();
+    let call = caller.append_symbol_call(target, word, &[arg, arg]);
+    assert!(module.verify().unwrap_err().contains("incompatible call"));
+    call.set_variadic_fixed_count(1);
+    module.verify().unwrap();
+
+    assert!(module.append_function("target", word).is_err());
+    assert_eq!(module.declarations().count(), 1);
+    let target_fn = module
+        .append_function_with_signature("target", word, &[word], true)
+        .unwrap();
+    assert!(target_fn.is_variadic());
+    assert_eq!(module.declarations().count(), 0);
+    assert!(matches!(
+        module.resolve_symbol(target),
+        Some(ModuleSymbol::Function(_))
+    ));
+    module.verify().unwrap();
+}
+
+#[test]
+fn globals_share_the_module_namespace_and_verify_symbolic_addresses() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let foreign = Box::pin_with(Context::new()).unwrap();
+    let mut module = ctx.create_module("m");
+    let word = ctx.i32_ty();
+    let target = module.intern_symbol("target");
+    module
+        .append_global(
+            "address",
+            ctx.ptr_ty(),
+            Some(Constant::GlobalAddress(target)),
+        )
+        .unwrap();
+    module.verify().unwrap();
+    let mut declaration = GlobalVariable::new(target, word, None);
+    declaration.address_space = 1;
+    module.insert_global(declaration).unwrap();
+    assert!(
+        module
+            .verify()
+            .unwrap_err()
+            .contains("address space mismatch")
+    );
+    assert!(module.append_function("target", word).is_err());
+    assert!(module.resolve_symbol(foreign.symbol("target")).is_none());
+    assert!(
+        module
+            .append_global("target", word, Some(Constant::Undef))
+            .is_err()
+    );
+    assert!(
+        module
+            .lookup_global("target")
+            .unwrap()
+            .initializer
+            .is_none()
+    );
+    let mut definition = GlobalVariable::new(target, word, Some(Constant::Integer(&[7, 0, 0, 0])));
+    definition.address_space = 1;
+    module.insert_global(definition).unwrap();
+    assert_eq!(module.globals().count(), 2);
+    assert!(
+        matches!(module.resolve_symbol(target), Some(ModuleSymbol::Global(global))
+        if global.initializer.is_some())
+    );
+}
+
+#[test]
+fn module_rejects_calls_to_globals_and_mistyped_initializers() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let mut module = ctx.create_module("m");
+    let target = module
+        .append_global("target", ctx.i32_ty(), Some(Constant::Float(0)))
+        .unwrap();
+    assert!(
+        module
+            .verify()
+            .unwrap_err()
+            .contains("constant type mismatch")
+    );
+
+    let mut module = ctx.create_module("m");
+    module.append_global("target", ctx.i32_ty(), None).unwrap();
+    let caller = module
+        .append_function("caller", ctx.void_ty())
+        .unwrap()
+        .entry_block();
+    caller.append_symbol_call(target, ctx.void_ty(), &[]);
+    assert!(
+        module
+            .verify()
+            .unwrap_err()
+            .contains("target is a global variable")
+    );
+}
