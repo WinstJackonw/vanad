@@ -1,36 +1,7 @@
-// TODO: Block(Ref?) Value
-use crate::{BlockArgument, BlockRef, Ty, Value};
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GlobalLinkage {
-    #[default]
-    External = 0,
-    Appending = 2,
-    Internal = 3,
-    Private = 9,
-    ExternalWeak = 7,
-    Common = 8,
-    AvailableExternally = 12,
-    Weak = 16,
-    WeakOdr = 17,
-    LinkOnce = 18,
-    LinkOnceOdr = 19,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UnnamedAddress {
-    #[default]
-    None = 0,
-    Global = 1,
-    Local = 2,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Visibility {
-    #[default]
-    Default = 0,
-    Hidden = 1,
-    Protected = 2,
-}
+//! Function definitions and control flow.
+use crate::{BlockArgument, BlockRef, Context, Symbol, Ty, Value};
+use crate::{Comdat, GlobalLinkage, UnnamedAddress, Visibility};
+use vanad_support::ilist::OwnedIlist;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallingConvention(u16);
@@ -47,43 +18,15 @@ impl CallingConvention {
     pub fn id(self) -> u16 {
         self.0
     }
-    // In FUNC_CODE_INST_CALL the convention begins at bit one. Bit zero
-    // and the high marker bits are independent tail and fast-math flags.
-    pub(crate) const CALL_MASK: u64 = (Self::MAX_ID as u64) << 1;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FunctionSymbol {
+pub struct FunctionProperties {
     pub calling_convention: CallingConvention,
     pub no_inline: bool,
     pub visibility: Visibility,
     pub unnamed_address: UnnamedAddress,
     pub dso_local: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThreadLocalMode {
-    #[default]
-    None = 0,
-    GeneralDynamic = 1,
-    LocalDynamic = 2,
-    InitialExec = 3,
-    LocalExec = 4,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComdatSelection {
-    Any = 1,
-    ExactMatch = 2,
-    Largest = 3,
-    NoDuplicates = 4,
-    SameSize = 5,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Comdat<'a> {
-    pub name: &'a [u8],
-    pub selection: ComdatSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +61,7 @@ pub enum Terminator<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionAttributes<'a> {
     pub comdat: Option<Comdat<'a>>,
-    pub symbol: FunctionSymbol,
+    pub properties: FunctionProperties,
     pub section: Option<&'a [u8]>,
     pub alignment: u32,
     pub linkage: GlobalLinkage,
@@ -138,37 +81,70 @@ impl<'a> Block<'a> {
     }
 }
 
+/// A definition always has an entry block. Its arguments are the parameters.
+/// Cloning copies the CFG and attributes, sharing context-owned block bodies.
 #[derive(Clone)]
-pub struct Function<'a> {
-    pub attributes: FunctionAttributes<'a>,
-    pub return_type: Ty<'a>,
-    pub name: String,
-    pub blocks: Vec<Block<'a>>,
+pub struct Function<'ctx> {
+    symbol: Symbol<'ctx>,
+    pub(crate) return_type: Ty<'ctx>,
+    pub(crate) attributes: FunctionAttributes<'ctx>,
+    pub(crate) blocks: OwnedIlist<Block<'ctx>>,
 }
 
 impl<'a> Function<'a> {
-    pub fn new(name: String, return_type: Ty<'a>, entry: BlockRef<'a>) -> Self {
-        Self {
-            name,
+    pub fn new(symbol: Symbol<'a>, return_type: Ty<'a>, entry: BlockRef<'a>) -> Self {
+        Self::from_blocks(
+            symbol,
             return_type,
-            blocks: vec![Block {
-                body: entry,
-                terminator: Terminator::Unreachable,
-            }],
-            attributes: Default::default(),
-        }
+            [Block::new(entry, Terminator::Unreachable)],
+        )
     }
-    pub fn single(name: String, block: BlockRef<'a>, returned: Option<Value<'a>>) -> Self {
+
+    pub fn from_blocks(
+        symbol: Symbol<'a>,
+        return_type: Ty<'a>,
+        blocks: impl IntoIterator<Item = Block<'a>>,
+    ) -> Self {
+        let blocks: OwnedIlist<_> = blocks.into_iter().collect();
+        Self::from_parts(symbol, return_type, blocks, FunctionAttributes::default())
+    }
+
+    pub(crate) fn from_parts(
+        symbol: Symbol<'a>,
+        return_type: Ty<'a>,
+        blocks: OwnedIlist<Block<'a>>,
+        attributes: FunctionAttributes<'a>,
+    ) -> Self {
+        assert!(!blocks.is_empty(), "function requires an entry block");
         Self {
-            name,
-            return_type: returned.map_or_else(|| block.context().void_ty(), Value::ty),
-            blocks: vec![Block {
-                body: block,
-                terminator: Terminator::Return(returned),
-            }],
-            attributes: Default::default(),
+            symbol,
+            return_type,
+            blocks,
+            attributes,
         }
     }
+
+    pub fn single(name: &str, block: BlockRef<'a>, returned: Option<Value<'a>>) -> Self {
+        let ctx = block.context();
+        Self::from_blocks(
+            ctx.symbol(name),
+            returned.map_or_else(|| ctx.void_ty(), Value::ty),
+            [Block::new(block, Terminator::Return(returned))],
+        )
+    }
+
+    pub(crate) fn rebuild<'b>(&self, blocks: OwnedIlist<Block<'b>>) -> Function<'b>
+    where
+        'a: 'b,
+    {
+        Function::from_parts(
+            self.symbol,
+            self.return_type,
+            blocks,
+            self.attributes.clone(),
+        )
+    }
+
     pub(crate) fn rebuild_single<'b>(
         &self,
         block: BlockRef<'b>,
@@ -177,25 +153,49 @@ impl<'a> Function<'a> {
     where
         'a: 'b,
     {
-        Function {
-            attributes: self.attributes.clone(),
-            ..Function::single(self.name.clone(), block, returned)
-        }
+        self.rebuild(
+            [Block::new(block, Terminator::Return(returned))]
+                .into_iter()
+                .collect(),
+        )
     }
-    pub fn name(&self) -> &str {
-        &self.name
+
+    pub fn context(&self) -> &'a Context {
+        self.entry_block().context()
+    }
+    pub fn symbol(&self) -> Symbol<'a> {
+        self.symbol
+    }
+    pub fn name(&self) -> &'a str {
+        self.symbol.as_str()
+    }
+
+    /// Derive the signature from the current entry arguments.
+    pub fn signature(&self) -> Ty<'a> {
+        let params: Vec<_> = self.parameters().map(|arg| arg.ty()).collect();
+        self.context().function_ty(self.return_type, &params, false)
+    }
+
+    pub fn entry(&self) -> &Block<'a> {
+        self.blocks.front().unwrap()
+    }
+    pub fn entry_mut(&mut self) -> &mut Block<'a> {
+        self.blocks.front_mut().unwrap()
     }
     pub fn return_type(&self) -> Ty<'a> {
         self.return_type
     }
     pub fn entry_block(&self) -> BlockRef<'a> {
-        self.blocks[0].body
+        self.entry().body
     }
-    pub fn blocks(&self) -> &[Block<'a>] {
-        &self.blocks
+    pub fn blocks(&self) -> impl DoubleEndedIterator<Item = &Block<'a>> + ExactSizeIterator {
+        self.blocks.iter()
+    }
+    pub fn blocks_mut(&mut self) -> impl Iterator<Item = &mut Block<'a>> {
+        self.blocks.iter_mut()
     }
     pub fn append_block(&mut self, block: BlockRef<'a>, term: Terminator<'a>) {
-        self.blocks.push(Block::new(block, term))
+        self.blocks.push_back(Block::new(block, term))
     }
     pub fn parameters(&self) -> impl Iterator<Item = BlockArgument<'a>> + use<'a> {
         self.entry_block().arguments()
@@ -213,31 +213,40 @@ impl<'a> Function<'a> {
             .map_or(&[], Vec::as_slice)
     }
     pub fn returned(&self) -> Option<Value<'a>> {
-        match self.blocks.as_slice() {
-            [
-                Block {
-                    terminator: Terminator::Return(v),
-                    ..
-                },
-            ] => *v,
+        if self.blocks.len() != 1 {
+            return None;
+        }
+        match self.blocks.front()?.terminator {
+            Terminator::Return(v) => v,
             _ => None,
         }
     }
     pub fn is_single_return(&self) -> bool {
-        matches!(
-            self.blocks.as_slice(),
-            [Block {
-                terminator: Terminator::Return(_),
-                ..
-            }]
-        )
+        self.blocks.len() == 1
+            && matches!(
+                self.blocks.front().unwrap().terminator,
+                Terminator::Return(_)
+            )
     }
     pub fn verify(&self) -> Result<(), String> {
         let mut blocks = std::collections::HashSet::new();
         if self.blocks.is_empty() {
             return Err("missing entry".into());
         }
+        let ctx = self.context();
+        if ctx.symbol(self.name()) != self.symbol() {
+            return Err("function symbol belongs to another context".into());
+        }
+        let mut names = std::collections::HashSet::new();
         for Block { body: b, .. } in &self.blocks {
+            if !std::ptr::eq(b.context(), ctx) {
+                return Err("block belongs to another context".into());
+            }
+            for name in b.operations().filter_map(|op| op.symbol()) {
+                if !names.insert(name.as_str()) {
+                    return Err(format!("duplicate value name {name}"));
+                }
+            }
             if !blocks.insert(*b) {
                 return Err("duplicate block".into());
             }
@@ -280,4 +289,31 @@ impl<'a> Function<'a> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn cloned_blocks_share_bodies_and_have_independent_terminators() {
+    use pin_init::PtrPinWith;
+    let ctx = Box::pin_with(crate::Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let exit = ctx.create_block();
+    let mut f = Function::single("f", entry, None);
+    assert!(f.is_single_return());
+    f.append_block(exit, Terminator::Return(None));
+    assert!(!f.is_single_return());
+    let mut copy = f.clone();
+    copy.blocks_mut().next().unwrap().terminator = Terminator::Branch(Edge {
+        destination: exit,
+        arguments: vec![],
+    });
+    assert_eq!(copy.entry_block(), entry);
+    assert_eq!(
+        copy.blocks().map(|b| b.body).collect::<Vec<_>>(),
+        [entry, exit]
+    );
+    assert!(matches!(
+        f.blocks().next().unwrap().terminator,
+        Terminator::Return(None)
+    ));
+    copy.verify().unwrap();
 }

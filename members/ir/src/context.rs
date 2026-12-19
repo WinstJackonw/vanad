@@ -16,7 +16,7 @@ use crate::{
         ArrayType, FixedVectorType, FunctionType, IntegerType, NamedType, PointerType, StructType,
         Ty, Type,
     },
-    module::{Module, OperationAdapter, OperationList},
+    module::Module,
 };
 
 /// Owns canonical IR types and their backing storage.
@@ -70,6 +70,7 @@ pub struct Context {
     // However, The user can not fetch a dangling Ty directly. Even if a
     // new Ty with same address is witnessed via old cache.
     // TODO: The cache can refresh and return a valid Ty to user.
+    symbols: RefCell<HashMap<&'static str, NonNull<crate::symbol::SymbolNode<'static>>>>,
     integers: RefCell<HashMap<u32, Node>>,
     bytes: RefCell<HashMap<u32, Node>>,
     pointers: RefCell<HashMap<u32, Node>>,
@@ -111,6 +112,7 @@ impl Context {
             Ok(slot.init_with_value(Self {
                 _pin: PhantomPinned,
                 arena: Bump::new(),
+                symbols: RefCell::default(),
                 integers: RefCell::default(),
                 bytes: RefCell::default(),
                 pointers: RefCell::default(),
@@ -350,12 +352,23 @@ impl Context {
         self.publish(node)
     }
 
+    pub fn symbol(&self, name: &str) -> crate::Symbol<'_> {
+        let mut symbols = self.symbols.borrow_mut();
+        let ptr = if let Some(&ptr) = symbols.get(name) {
+            ptr
+        } else {
+            // Only this private index erases the arena lifetime. Returned handles
+            // borrow self, and the arena never moves or resets while borrowed.
+            let text = unsafe { &*(self.arena.alloc_str(name) as *const str) };
+            let ptr = NonNull::from(self.arena.alloc(crate::symbol::SymbolNode(text)));
+            symbols.insert(text, ptr);
+            ptr
+        };
+        unsafe { crate::Symbol(ptr.as_ref()) }
+    }
+
     pub fn create_module(&self, name: impl Into<Box<str>>) -> Module<'_> {
-        Module {
-            name: name.into(),
-            operations: OperationList::new(OperationAdapter::new()),
-            ctx: self,
-        }
+        Module::new(self, name.into())
     }
 }
 

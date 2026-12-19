@@ -6,7 +6,8 @@ use std::{
 };
 
 use intrusive_collections::{
-    Adapter, LinkedList, LinkedListLink, PointerOps, UnsafeRef, linked_list::LinkedListOps,
+    Adapter, LinkedList, LinkedListLink, PointerOps, UnsafeRef, intrusive_adapter,
+    linked_list::LinkedListOps,
 };
 
 pub unsafe trait IlistAllocTraits<N> {
@@ -236,12 +237,21 @@ where
 }
 pub struct Node<T> {
     link: LinkedListLink,
-    value: T,
+    value: std::cell::UnsafeCell<T>,
 }
 
 impl<T> Node<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            link: LinkedListLink::new(),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+    pub fn value_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
     pub fn value(&self) -> &T {
-        &self.value
+        unsafe { &*self.value.get() }
     }
 }
 
@@ -473,5 +483,170 @@ where
             .transfer_nodes_from_list(source.traits.callbacks_mut(), node);
 
         Ok(())
+    }
+}
+
+intrusive_adapter!(pub NodeAdapter<T> = UnsafeRef<Node<T>>: Node<T> { link => LinkedListLink });
+intrusive_adapter!(OwnedAdapter<T> = Box<Node<T>>: Node<T> { link => LinkedListLink });
+
+/// Owns each linked node in a separate allocation. Moving the list or
+/// appending another node leaves existing nodes at their original addresses.
+pub struct OwnedIlist<T> {
+    inner: LinkedList<OwnedAdapter<T>>,
+    len: usize,
+}
+
+impl<T> OwnedIlist<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: LinkedList::new(OwnedAdapter::new()),
+            len: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+    pub fn push_back(&mut self, value: T) {
+        self.inner.push_back(Box::new(Node::new(value)));
+        self.len += 1;
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut cursor = self.inner.front_mut();
+        while let Some(node) = cursor.get() {
+            if keep(node.value()) {
+                cursor.move_next();
+            } else {
+                self.len -= 1;
+                // Removing the current node advances the cursor to its successor.
+                drop(cursor.remove().unwrap());
+            }
+        }
+    }
+    pub fn front(&self) -> Option<&T> {
+        self.inner.front().get().map(Node::value)
+    }
+    pub fn back_node(&self) -> Option<&Node<T>> {
+        self.inner.back().get()
+    }
+    pub fn back(&self) -> Option<&T> {
+        self.back_node().map(Node::value)
+    }
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.iter_mut().next()
+    }
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.iter_mut().next_back()
+    }
+    pub fn iter(&self) -> OwnedIter<'_, T> {
+        OwnedIter {
+            inner: self.inner.iter(),
+            remaining: self.len,
+        }
+    }
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
+        // The exclusive list borrow prevents other access to the payloads.
+        // Each node is yielded once, including when mixing next and next_back.
+        // Only the disjoint UnsafeCell payload is mutated, never its links.
+        self.inner
+            .iter()
+            .map(|node| unsafe { &mut *node.value.get() })
+    }
+}
+
+pub struct OwnedIter<'a, T> {
+    inner: intrusive_collections::linked_list::Iter<'a, OwnedAdapter<T>>,
+    remaining: usize,
+}
+impl<'a, T> Iterator for OwnedIter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.inner.next()?;
+        self.remaining -= 1;
+        Some(node.value())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+impl<T> DoubleEndedIterator for OwnedIter<'_, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let node = self.inner.next_back()?;
+        self.remaining -= 1;
+        Some(node.value())
+    }
+}
+impl<T> ExactSizeIterator for OwnedIter<'_, T> {}
+impl<'a, T> IntoIterator for &'a OwnedIlist<T> {
+    type Item = &'a T;
+    type IntoIter = OwnedIter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<T> Default for OwnedIlist<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T> Extend<T> for OwnedIlist<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for value in iter {
+            self.push_back(value);
+        }
+    }
+}
+impl<T> FromIterator<T> for OwnedIlist<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut list = Self::new();
+        list.extend(iter);
+        list
+    }
+}
+impl<T: Clone> Clone for OwnedIlist<T> {
+    fn clone(&self) -> Self {
+        self.iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::OwnedIlist;
+    use std::rc::Rc;
+
+    #[test]
+    fn retain_unlinks_and_drops_only_removed_nodes() {
+        let token = Rc::new(());
+        let mut list: OwnedIlist<_> = (0..5).map(|i| (i, token.clone())).collect();
+        let survivor = std::ptr::from_ref(list.iter().nth(1).unwrap());
+        list.retain(|(i, _)| i % 2 == 1);
+        assert_eq!(list.len(), 2);
+        assert_eq!(Rc::strong_count(&token), 3);
+        assert_eq!(survivor, std::ptr::from_ref(list.front().unwrap()));
+        assert_eq!(list.back().unwrap().0, 3);
+        list.retain(|_| false);
+        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
+        assert_eq!(Rc::strong_count(&token), 1);
+        list.push_back((5, token.clone()));
+        drop(list);
+        assert_eq!(Rc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn mutable_iteration_visits_each_payload_once() {
+        let mut list: OwnedIlist<_> = (0..3).collect();
+        let original = list.clone();
+        let mut iter = list.iter_mut();
+        let first = iter.next().unwrap();
+        let last = iter.next_back().unwrap();
+        let middle = iter.next().unwrap();
+        assert!(iter.next_back().is_none());
+        (*first, *middle, *last) = (3, 4, 5);
+        drop(iter);
+        assert!(list.iter().rev().copied().eq([5, 4, 3]));
+        assert!(original.iter().copied().eq(0..3));
     }
 }
