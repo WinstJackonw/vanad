@@ -17,7 +17,9 @@ fn module_bindings_and_direct_calls() {
     assert_eq!(call.symbol(), None);
     assert_eq!(
         call.kind(),
-        OperationKind::Call(m.append_function("target", ctx.i32_ty()).unwrap().symbol())
+        OpKind::Call(Callee::Direct(
+            m.append_function("target", ctx.i32_ty()).unwrap().symbol()
+        ))
     );
     assert_eq!(m.lookup_function("target").unwrap().symbol(), target);
     assert_eq!(ctx.create_module("other").lookup_symbol("target"), None);

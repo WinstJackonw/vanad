@@ -1,8 +1,8 @@
 //! Module-local bindings for context-owned symbols.
-use crate::value::{aggregate_fields, array_data_layout, scalar_bits};
+use crate::ir::ops::{aggregate_fields, array_data_layout, scalar_bits};
 use crate::{
-    Block, BlockRef, Constant, Context, Function, FunctionAttributes, OperationKind, Symbol,
-    Terminator, ThreadLocalMode, Ty, Type,
+    Block, BlockRef, Constant, Context, Function, FunctionAttributes, OpKind, Symbol, Terminator,
+    ThreadLocalMode, Ty, Type,
 };
 use hashbrown::HashMap;
 use std::{ops::Deref, ptr::NonNull};
@@ -414,11 +414,11 @@ impl<'ctx> Module<'ctx> {
                 .verify()
                 .map_err(|e| format!("{}: {e}", function.name()))?;
             for op in function.blocks().flat_map(|block| block.body.operations()) {
-                if let OperationKind::ConstantOperation(constant) = op.kind() {
+                if let OpKind::Constant(&constant) = op.kind() {
                     self.verify_constant(op.result().value().ty(), constant)
                         .map_err(|e| format!("{}: {e}", function.name()))?;
                 }
-                let OperationKind::Call(symbol) = op.kind() else {
+                let OpKind::Call(crate::Callee::Direct(symbol)) = op.kind() else {
                     continue;
                 };
                 if self.ctx.symbol(symbol.as_str()) != symbol {

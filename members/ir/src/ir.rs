@@ -1,3 +1,4 @@
+pub mod globals;
 pub mod ops;
 
 use std::ptr::NonNull;
@@ -47,6 +48,7 @@ pub enum Type<'ctx> {
     Double,
     Label,
     Integer(IntegerType),
+    // unsupported
     Byte(IntegerType),
     Metadata,
     Pointer(PointerType),
@@ -136,6 +138,7 @@ impl<'ctx> StructType<'ctx> {
 
 #[derive(Debug)]
 pub struct NamedType<'ctx> {
+    pub is_opaque: bool,
     pub name: &'ctx str,
     pub is_packed: bool,
     pub fields: Trailing<NonNull<Type<'ctx>>, u32>,
@@ -164,6 +167,13 @@ impl<'ctx> FunctionType<'ctx> {
     }
 }
 impl<'ctx> Type<'ctx> {
+    pub(crate) fn record_packing(&self) -> Option<bool> {
+        match self {
+            Self::Struct(s) => Some(s.is_packed()),
+            Self::Named(s) if !s.is_opaque => Some(s.is_packed()),
+            _ => None,
+        }
+    }
     pub fn tail(&self) -> &[Ty<'ctx>] {
         let marker = match self {
             Self::Struct(node) => &node.fields,
