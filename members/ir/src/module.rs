@@ -1,8 +1,8 @@
 //! Module-local bindings for context-owned symbols.
 use crate::ir::ops::{aggregate_fields, array_data_layout, scalar_bits};
 use crate::{
-    Block, BlockRef, Constant, Context, Function, FunctionAttributes, OpKind, Symbol, Terminator,
-    ThreadLocalMode, Ty, Type,
+    BlockRef, Constant, Context, Function, FunctionAttributes, OpKind, Symbol, ThreadLocalMode, Ty,
+    Type,
 };
 use hashbrown::HashMap;
 use std::{ops::Deref, ptr::NonNull};
@@ -91,14 +91,8 @@ impl<'ctx> FunctionMut<'_, 'ctx> {
     pub fn attributes_mut(&mut self) -> &mut FunctionAttributes<'ctx> {
         self.0.attributes_mut()
     }
-    pub fn entry_mut(&mut self) -> &mut Block<'ctx> {
-        self.0.entry_mut()
-    }
-    pub fn blocks_mut(&mut self) -> impl Iterator<Item = &mut Block<'ctx>> {
-        self.0.blocks_mut()
-    }
-    pub fn append_block(&mut self, body: BlockRef<'ctx>, term: Terminator<'ctx>) {
-        self.0.append_block(body, term)
+    pub fn append_block(&mut self, block: BlockRef<'ctx>) {
+        self.0.append_block(block)
     }
 }
 
@@ -413,7 +407,11 @@ impl<'ctx> Module<'ctx> {
             function
                 .verify()
                 .map_err(|e| format!("{}: {e}", function.name()))?;
-            for op in function.blocks().flat_map(|block| block.body.operations()) {
+            for op in function
+                .blocks()
+                .iter()
+                .flat_map(|block| block.operations())
+            {
                 if let OpKind::Constant(&constant) = op.kind() {
                     self.verify_constant(op.result().value().ty(), constant)
                         .map_err(|e| format!("{}: {e}", function.name()))?;

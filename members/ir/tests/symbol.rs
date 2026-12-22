@@ -9,10 +9,7 @@ fn module_bindings_and_direct_calls() {
     let mut m = ctx.create_module("m");
     let target = m.intern_symbol("target");
     assert!(m.lookup_function("target").is_none());
-    let b = m
-        .append_function("caller", ctx.i32_ty())
-        .unwrap()
-        .entry_block();
+    let b = m.append_function("caller", ctx.i32_ty()).unwrap().entry();
     let call = b.append_symbol_call(target, ctx.i32_ty(), &[]);
     assert_eq!(call.symbol(), None);
     assert_eq!(
@@ -36,7 +33,7 @@ fn local_names_roundtrip() {
     let bytes = bitcode::encode(&f).unwrap();
     let decoded = bitcode::decode(&ctx, &bytes).unwrap();
     let names = decoded
-        .entry_block()
+        .entry()
         .operations()
         .map(|op| op.symbol())
         .collect::<Vec<_>>();
@@ -139,10 +136,7 @@ fn variadic_declaration_is_checked_and_can_be_defined() {
         module.declare_function("target", ctx.function_ty(word, &[word], true)),
         Ok(target)
     );
-    let caller = module
-        .append_function("caller", word)
-        .unwrap()
-        .entry_block();
+    let caller = module.append_function("caller", word).unwrap().entry();
     let arg = caller.append_argument(word).value();
     let call = caller.append_symbol_call(target, word, &[arg, arg]);
     assert!(module.verify().unwrap_err().contains("incompatible call"));
@@ -230,7 +224,7 @@ fn module_rejects_calls_to_globals_and_mistyped_initializers() {
     let caller = module
         .append_function("caller", ctx.void_ty())
         .unwrap()
-        .entry_block();
+        .entry();
     caller.append_symbol_call(target, ctx.void_ty(), &[]);
     assert!(
         module

@@ -324,6 +324,7 @@ struct ArgumentData<'a> {
 }
 
 struct BlockData<'a> {
+    terminator: Cell<crate::Terminator<'a>>,
     ctx: &'a Context,
     operations: RefCell<SimpleIlist<NodeAdapter<OpData<'a>>>>,
     first_arg: Cell<Option<BlockArgument<'a>>>,
@@ -455,6 +456,7 @@ impl Context {
     pub fn create_block(&self) -> BlockRef<'_> {
         BlockRef(NonNull::from(self.arena.alloc(BlockData {
             ctx: self,
+            terminator: Cell::new(crate::Terminator::Unreachable),
             operations: RefCell::new(SimpleIlist::new(NodeAdapter::new())),
             first_arg: Cell::default(),
             last_arg: Cell::default(),
@@ -462,6 +464,31 @@ impl Context {
     }
 }
 impl<'a> BlockRef<'a> {
+    pub fn terminator(self) -> crate::Terminator<'a> {
+        self.node().terminator.get()
+    }
+    pub fn set_terminator(self, term: crate::Terminator<'a>) {
+        self.node().terminator.set(term);
+    }
+    pub fn edge(self, arguments: &[Value<'a>]) -> crate::Edge<'a> {
+        crate::Edge {
+            destination: self,
+            arguments: self.context().arena.alloc_slice_copy(arguments),
+        }
+    }
+    pub fn set_switch(
+        self,
+        value: Value<'a>,
+        default: crate::Edge<'a>,
+        cases: &[(Value<'a>, crate::Edge<'a>)],
+    ) {
+        self.set_terminator(crate::Terminator::Switch {
+            value,
+            default,
+            cases: self.context().arena.alloc_slice_copy(cases),
+        });
+    }
+
     pub(crate) fn context(self) -> &'a Context {
         self.node().ctx
     }
@@ -1297,18 +1324,12 @@ mod tests {
         let mut module = ctx.create_module("test");
         assert_eq!(module.name(), "test");
         assert!(module.functions().next().is_none());
-        let block = module
-            .append_function("f", ctx.void_ty())
-            .unwrap()
-            .entry_block();
-        let other = module
-            .append_function("g", ctx.void_ty())
-            .unwrap()
-            .entry_block();
+        let block = module.append_function("f", ctx.void_ty()).unwrap().entry();
+        let other = module.append_function("g", ctx.void_ty()).unwrap().entry();
         assert_eq!(
             module
                 .functions()
-                .map(|f| (f.name(), f.entry_block()))
+                .map(|f| (f.name(), f.entry()))
                 .collect::<Vec<_>>(),
             [("f", block), ("g", other)]
         );

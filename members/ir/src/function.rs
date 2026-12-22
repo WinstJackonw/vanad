@@ -1,7 +1,7 @@
 //! Function definitions and control flow.
 use crate::{BlockArgument, BlockRef, Context, Symbol, Ty, Value};
 use crate::{Comdat, GlobalLinkage, UnnamedAddress, Visibility};
-use vanad_support::ilist::OwnedIlist;
+use hashbrown::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallingConvention(u16);
@@ -36,12 +36,12 @@ pub enum ParameterExtension {
 }
 
 /// A successor carries one SSA value for each argument of its destination.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Edge<'a> {
     pub destination: BlockRef<'a>,
-    pub arguments: Vec<Value<'a>>,
+    pub arguments: &'a [Value<'a>],
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Terminator<'a> {
     Unreachable,
     Return(Option<Value<'a>>),
@@ -54,7 +54,7 @@ pub enum Terminator<'a> {
     Switch {
         value: Value<'a>,
         default: Edge<'a>,
-        cases: Vec<(Value<'a>, Edge<'a>)>,
+        cases: &'a [(Value<'a>, Edge<'a>)],
     },
 }
 
@@ -68,104 +68,101 @@ pub struct FunctionAttributes<'a> {
     pub return_extension: Option<ParameterExtension>,
     pub parameter_attributes: Vec<Vec<u64>>,
 }
-/// A basic block and its outgoing control flow. Edges identify the body by reference.
-#[derive(Clone, Debug)]
-pub struct Block<'a> {
-    pub body: BlockRef<'a>,
-    pub terminator: Terminator<'a>,
-}
-
-impl<'a> Block<'a> {
-    pub fn new(body: BlockRef<'a>, terminator: Terminator<'a>) -> Self {
-        Self { body, terminator }
-    }
-}
-
-/// A definition always has an entry block. Its arguments are the parameters.
-/// Cloning copies the CFG and attributes, sharing context-owned block bodies.
-#[derive(Clone)]
+/// Blocks are in layout order, with the entry first.
 pub struct Function<'ctx> {
     symbol: Symbol<'ctx>,
     variadic: bool,
     pub(crate) return_type: Ty<'ctx>,
     pub(crate) attributes: FunctionAttributes<'ctx>,
-    pub(crate) blocks: OwnedIlist<Block<'ctx>>,
+    blocks: Vec<BlockRef<'ctx>>,
 }
 
 impl<'a> Function<'a> {
     pub fn new(symbol: Symbol<'a>, return_type: Ty<'a>, entry: BlockRef<'a>) -> Self {
-        Self::from_blocks(
-            symbol,
-            return_type,
-            [Block::new(entry, Terminator::Unreachable)],
-        )
-    }
-
-    pub fn from_blocks(
-        symbol: Symbol<'a>,
-        return_type: Ty<'a>,
-        blocks: impl IntoIterator<Item = Block<'a>>,
-    ) -> Self {
-        let blocks: OwnedIlist<_> = blocks.into_iter().collect();
-        Self::from_parts(symbol, return_type, blocks, FunctionAttributes::default())
-    }
-
-    pub(crate) fn from_parts(
-        symbol: Symbol<'a>,
-        return_type: Ty<'a>,
-        blocks: OwnedIlist<Block<'a>>,
-        attributes: FunctionAttributes<'a>,
-    ) -> Self {
-        assert!(!blocks.is_empty(), "function requires an entry block");
         Self {
             symbol,
-            variadic: false,
             return_type,
-            blocks,
-            attributes,
+            variadic: false,
+            attributes: Default::default(),
+            blocks: vec![entry],
         }
     }
 
     pub fn single(name: &str, block: BlockRef<'a>, returned: Option<Value<'a>>) -> Self {
         let ctx = block.context();
-        Self::from_blocks(
+        block.set_terminator(Terminator::Return(returned));
+        Self::new(
             ctx.symbol(name),
             returned.map_or_else(|| ctx.void_ty(), Value::ty),
-            [Block::new(block, Terminator::Return(returned))],
+            block,
         )
     }
 
-    pub(crate) fn rebuild<'b>(&self, blocks: OwnedIlist<Block<'b>>) -> Function<'b>
-    where
-        'a: 'b,
-    {
-        let mut function = Function::from_parts(
-            self.symbol,
-            self.return_type,
-            blocks,
-            self.attributes.clone(),
-        );
-        function.variadic = self.variadic;
-        function
-    }
-
-    pub(crate) fn rebuild_single<'b>(
-        &self,
-        block: BlockRef<'b>,
-        returned: Option<Value<'b>>,
-    ) -> Function<'b>
-    where
-        'a: 'b,
-    {
-        self.rebuild(
-            [Block::new(block, Terminator::Return(returned))]
-                .into_iter()
-                .collect(),
-        )
+    /// Copy a well-formed definition into fresh blocks in the same context.
+    pub fn deep_clone(&self) -> Self {
+        let ctx = self.context();
+        let mut blocks = HashMap::new();
+        let mut values = HashMap::new();
+        for &old in self.blocks() {
+            let new = ctx.create_block();
+            blocks.insert(old, new);
+            for arg in old.arguments() {
+                values.insert(arg.value(), new.append_argument(arg.ty()).value());
+            }
+            for op in old.operations() {
+                let inputs = op.operands().map(|o| o.value()).collect::<Vec<_>>();
+                let copy = new.append(op.kind(), op.result().value().ty(), &inputs);
+                copy.copy_attributes_from(op);
+                values.insert(op.result().value(), copy.result().value());
+            }
+        }
+        // Layout order need not be dominance order. Resolve uses only once
+        // every definition has a new identity.
+        let edge = |e: Edge<'a>| Edge {
+            destination: blocks[&e.destination],
+            arguments: ctx
+                .arena
+                .alloc_slice_fill_iter(e.arguments.iter().map(|v| values[v])),
+        };
+        for &old in self.blocks() {
+            let new = blocks[&old];
+            for operand in new.operations().flat_map(|op| op.operands()) {
+                operand.set(values[&operand.value()]);
+            }
+            use Terminator::*;
+            new.set_terminator(match old.terminator() {
+                Unreachable => Unreachable,
+                Return(v) => Return(v.map(|v| values[&v])),
+                Branch(e) => Branch(edge(e)),
+                Conditional { condition, yes, no } => Conditional {
+                    condition: values[&condition],
+                    yes: edge(yes),
+                    no: edge(no),
+                },
+                Switch {
+                    value,
+                    default,
+                    cases,
+                } => Switch {
+                    value: values[&value],
+                    default: edge(default),
+                    cases: ctx
+                        .arena
+                        .alloc_slice_fill_iter(cases.iter().map(|(v, e)| (values[v], edge(*e)))),
+                },
+            });
+        }
+        Self {
+            symbol: self.symbol,
+            variadic: self.variadic,
+            return_type: self.return_type,
+            attributes: self.attributes.clone(),
+            blocks: self.blocks.iter().map(|b| blocks[b]).collect(),
+        }
     }
 
     pub fn context(&self) -> &'a Context {
-        self.entry_block().context()
+        self.entry().context()
     }
     pub fn symbol(&self) -> Symbol<'a> {
         self.symbol
@@ -189,29 +186,25 @@ impl<'a> Function<'a> {
         self.variadic = variadic;
     }
 
-    pub fn entry(&self) -> &Block<'a> {
-        self.blocks.front().unwrap()
-    }
-    pub fn entry_mut(&mut self) -> &mut Block<'a> {
-        self.blocks.front_mut().unwrap()
+    pub fn entry(&self) -> BlockRef<'a> {
+        self.blocks[0]
     }
     pub fn return_type(&self) -> Ty<'a> {
         self.return_type
     }
-    pub fn entry_block(&self) -> BlockRef<'a> {
-        self.entry().body
+    pub fn blocks(&self) -> &[BlockRef<'a>] {
+        &self.blocks
     }
-    pub fn blocks(&self) -> impl DoubleEndedIterator<Item = &Block<'a>> + ExactSizeIterator {
-        self.blocks.iter()
+    pub fn append_block(&mut self, block: BlockRef<'a>) {
+        assert!(std::ptr::eq(self.context(), block.context()));
+        self.blocks.push(block);
     }
-    pub fn blocks_mut(&mut self) -> impl Iterator<Item = &mut Block<'a>> {
-        self.blocks.iter_mut()
-    }
-    pub fn append_block(&mut self, block: BlockRef<'a>, term: Terminator<'a>) {
-        self.blocks.push_back(Block::new(block, term))
+    pub fn retain_blocks(&mut self, mut keep: impl FnMut(BlockRef<'a>) -> bool) {
+        let entry = self.entry();
+        self.blocks.retain(|&b| b == entry || keep(b));
     }
     pub fn parameters(&self) -> impl Iterator<Item = BlockArgument<'a>> + use<'a> {
-        self.entry_block().arguments()
+        self.entry().arguments()
     }
     pub fn attributes(&self) -> &FunctionAttributes<'a> {
         &self.attributes
@@ -229,17 +222,13 @@ impl<'a> Function<'a> {
         if self.blocks.len() != 1 {
             return None;
         }
-        match self.blocks.front()?.terminator {
+        match self.entry().terminator() {
             Terminator::Return(v) => v,
             _ => None,
         }
     }
     pub fn is_single_return(&self) -> bool {
-        self.blocks.len() == 1
-            && matches!(
-                self.blocks.front().unwrap().terminator,
-                Terminator::Return(_)
-            )
+        self.blocks.len() == 1 && matches!(self.entry().terminator(), Terminator::Return(_))
     }
     pub fn verify(&self) -> Result<(), String> {
         let mut blocks = std::collections::HashSet::new();
@@ -251,7 +240,7 @@ impl<'a> Function<'a> {
             return Err("function symbol belongs to another context".into());
         }
         let mut names = std::collections::HashSet::new();
-        for Block { body: b, .. } in &self.blocks {
+        for b in &self.blocks {
             if !std::ptr::eq(b.context(), ctx) {
                 return Err("block belongs to another context".into());
             }
@@ -265,7 +254,7 @@ impl<'a> Function<'a> {
             }
         }
         let check = |e: &Edge<'a>| -> Result<(), String> {
-            if !blocks.contains(&e.destination) || e.destination == self.entry_block() {
+            if !blocks.contains(&e.destination) || e.destination == self.entry() {
                 return Err("invalid branch destination".into());
             }
             if !e
@@ -278,8 +267,8 @@ impl<'a> Function<'a> {
             }
             Ok(())
         };
-        for Block { terminator: t, .. } in &self.blocks {
-            match t {
+        for b in &self.blocks {
+            match &b.terminator() {
                 Terminator::Branch(e) => check(e)?,
                 Terminator::Conditional { yes, no, .. } => {
                     check(yes)?;
@@ -287,12 +276,12 @@ impl<'a> Function<'a> {
                 }
                 Terminator::Switch { default, cases, .. } => {
                     check(default)?;
-                    for (_, e) in cases {
+                    for (_, e) in *cases {
                         check(e)?
                     }
                 }
                 Terminator::Return(v)
-                    if v.map_or_else(|| self.entry_block().context().void_ty(), Value::ty)
+                    if v.map_or_else(|| self.entry().context().void_ty(), Value::ty)
                         != self.return_type =>
                 {
                     return Err("return type mismatch".into());
@@ -305,28 +294,69 @@ impl<'a> Function<'a> {
 }
 
 #[test]
-fn cloned_blocks_share_bodies_and_have_independent_terminators() {
+fn clone_remaps_loop_and_ssa_values() {
     use pin_init::PtrPinWith;
-    let ctx = Box::pin_with(crate::Context::new()).unwrap();
+    let ctx = Box::pin_with(Context::new()).unwrap();
     let entry = ctx.create_block();
-    let exit = ctx.create_block();
-    let mut f = Function::single("f", entry, None);
-    assert!(f.is_single_return());
-    f.append_block(exit, Terminator::Return(None));
-    assert!(!f.is_single_return());
-    let mut copy = f.clone();
-    copy.blocks_mut().next().unwrap().terminator = Terminator::Branch(Edge {
-        destination: exit,
-        arguments: vec![],
-    });
-    assert_eq!(copy.entry_block(), entry);
-    assert_eq!(
-        copy.blocks().map(|b| b.body).collect::<Vec<_>>(),
-        [entry, exit]
-    );
-    assert!(matches!(
-        f.blocks().next().unwrap().terminator,
-        Terminator::Return(None)
-    ));
+    let arg = entry.append_argument(ctx.i32_ty()).value();
+    let body = ctx.create_block();
+    let phi = body.append_argument(ctx.i32_ty()).value();
+    let result = body.append_freeze(phi).result().value();
+    let mut f = Function::new(ctx.symbol("loop"), ctx.void_ty(), entry);
+    f.append_block(body);
+    for (block, value) in [(entry, arg), (body, result)] {
+        block.set_terminator(Terminator::Branch(body.edge(&[value])));
+    }
+    let mut copy = f.deep_clone();
     copy.verify().unwrap();
+    let cloned = copy.blocks()[1];
+    assert_ne!(cloned, body);
+    let op = cloned.operations().next().unwrap();
+    assert_eq!(op.operands().next().unwrap().value().block(), cloned);
+    let Terminator::Branch(edge) = cloned.terminator() else {
+        panic!()
+    };
+    assert_eq!(edge.destination, cloned);
+    assert_eq!(edge.arguments, &[op.result().value()]);
+    copy.entry().set_terminator(Terminator::Return(None));
+    copy.retain_blocks(|_| false);
+    assert!(copy.is_single_return());
+    assert!(matches!(entry.terminator(), Terminator::Branch(_)));
+    f.verify().unwrap();
+}
+
+#[test]
+fn clone_remaps_switch_and_return() {
+    use pin_init::PtrPinWith;
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let key = entry.append_argument(ctx.i32_ty()).value();
+    let zero = entry
+        .append_constant(ctx.i32_ty(), crate::Constant::Integer(&[0; 4]))
+        .result()
+        .value();
+    let exit = ctx.create_block();
+    let param = exit.append_argument(ctx.i32_ty()).value();
+    exit.set_terminator(Terminator::Return(Some(param)));
+    entry.set_switch(key, exit.edge(&[key]), &[(zero, exit.edge(&[zero]))]);
+    let mut f = Function::new(ctx.symbol("choose"), ctx.i32_ty(), entry);
+    f.append_block(exit);
+    let copy = f.deep_clone();
+    copy.verify().unwrap();
+    let Terminator::Switch {
+        value,
+        default,
+        cases,
+    } = copy.entry().terminator()
+    else {
+        panic!()
+    };
+    let dest = copy.blocks()[1];
+    assert_eq!(value, copy.parameters().next().unwrap().value());
+    assert_eq!(default.destination, dest);
+    assert_eq!(default.arguments, &[value]);
+    assert_eq!(cases[0].0.block(), copy.entry());
+    assert_eq!(cases[0].1.destination, dest);
+    assert_eq!(cases[0].1.arguments, &[cases[0].0]);
+    assert!(matches!(dest.terminator(),Terminator::Return(Some(v)) if v.block()==dest));
 }
