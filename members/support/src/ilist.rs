@@ -540,6 +540,9 @@ impl<T> OwnedIlist<T> {
     pub fn back_mut(&mut self) -> Option<&mut T> {
         self.iter_mut().next_back()
     }
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = &Node<T>> {
+        self.inner.iter()
+    }
     pub fn iter(&self) -> OwnedIter<'_, T> {
         OwnedIter {
             inner: self.inner.iter(),
