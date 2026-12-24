@@ -290,7 +290,7 @@ handle!(Value, ValueData);
 handle!(Op, OpNode);
 handle!(BlockRef, BlockData);
 handle!(BlockArgument, ArgumentStorage);
-handle!(OpOperand, UseData);
+handle!(Operand, UseData);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpResult<'a>(Value<'a>);
@@ -301,7 +301,7 @@ pub enum ValueDef<'a> {
     Result(OpResult<'a>),
 }
 
-type Link<'a> = Cell<Option<OpOperand<'a>>>;
+type Link<'a> = Cell<Option<Operand<'a>>>;
 
 struct ValueData<'a> {
     tagged_ty: NonNull<Type<'a>>,
@@ -324,7 +324,7 @@ struct ArgumentData<'a> {
 }
 
 struct BlockData<'a> {
-    terminator: Cell<crate::Terminator<'a>>,
+    terminator: Cell<crate::Terminator<'a, Operand<'a>>>,
     ctx: &'a Context,
     operations: RefCell<SimpleIlist<NodeAdapter<OpData<'a>>>>,
     first_arg: Cell<Option<BlockArgument<'a>>>,
@@ -353,11 +353,66 @@ struct OpData<'a> {
     kind: OpKind<'a>,
 }
 
+/// The instruction or block terminator that owns an operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum User<'a> {
+    Op(Op<'a>),
+    Terminator(BlockRef<'a>),
+}
+
+impl<'a> User<'a> {
+    pub fn block(self) -> BlockRef<'a> {
+        match self {
+            Self::Op(op) => op.block(),
+            Self::Terminator(block) => block,
+        }
+    }
+}
+
+// Both allocations leave bit zero free. Only block pointers carry the tag.
+const _: () = assert!(align_of::<OpNode>() >= 2 && align_of::<BlockData>() >= 2);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct TaggedUser<'a>(NonNull<()>, PhantomData<User<'a>>);
+
+impl<'a> TaggedUser<'a> {
+    fn new(user: User<'a>) -> Self {
+        let ptr = match user {
+            User::Op(op) => op.0.cast(),
+            User::Terminator(block) => block.0.map_addr(|addr| addr | 1).cast(),
+        };
+        Self(ptr, PhantomData)
+    }
+
+    fn get(self) -> User<'a> {
+        if self.0.addr().get() & 1 == 0 {
+            User::Op(Op(self.0.cast()))
+        } else {
+            let ptr = self
+                .0
+                .map_addr(|addr| NonZeroUsize::new(addr.get() & !1).unwrap());
+            User::Terminator(BlockRef(ptr.cast()))
+        }
+    }
+}
+
 struct UseData<'a> {
-    owner: Op<'a>,
+    owner: TaggedUser<'a>,
     value: Cell<Value<'a>>,
     next: Link<'a>,
-    prev_link: Cell<NonNull<Link<'a>>>,
+    prev_link: Cell<Option<NonNull<Link<'a>>>>,
+}
+
+impl<'a> UseData<'a> {
+    fn new(owner: User<'a>, value: Value<'a>) -> Self {
+        Self {
+            owner: TaggedUser::new(owner),
+            value: Cell::new(value),
+            next: Cell::default(),
+            prev_link: Cell::default(),
+        }
+    }
 }
 
 const _: () = assert!(align_of::<Type>() >= 2);
@@ -370,8 +425,9 @@ const _: () = {
     assert!(size_of::<Option<Value>>() == 8);
     assert!(size_of::<BlockArgument>() == 8);
     assert!(size_of::<OpResult>() == 8);
-    assert!(size_of::<OpOperand>() == 8);
+    assert!(size_of::<Operand>() == 8);
     assert!(size_of::<ValueData>() == 16);
+    assert!(size_of::<TaggedUser>() == 8);
     assert!(size_of::<UseData>() == 32);
     assert!(size_of::<ArgumentStorage>() == 40);
 };
@@ -419,14 +475,9 @@ impl<'a> OperationStorage<'a> {
             });
             let op = Op(base.byte_add(OP_OFFSET).cast());
             for (index, value) in inputs.iter().copied().enumerate() {
-                let operand = OpOperand(base.byte_add(tail).cast::<UseData>().add(index));
-                operand.0.as_ptr().write(UseData {
-                    owner: op,
-                    value: Cell::new(value),
-                    next: Cell::default(),
-                    prev_link: Cell::new(NonNull::dangling()),
-                });
-                operand.attach(value);
+                let operand = Operand(base.byte_add(tail).cast::<UseData>().add(index));
+                operand.0.as_ptr().write(UseData::new(User::Op(op), value));
+                operand.attach();
             }
             op
         }
@@ -439,11 +490,11 @@ impl<'a> OperationStorage<'a> {
     fn result(op: Op<'a>) -> OpResult<'a> {
         unsafe { OpResult(Value(op.0.byte_sub(OP_OFFSET).cast())) }
     }
-    fn operands(op: Op<'a>) -> impl ExactSizeIterator<Item = OpOperand<'a>> {
+    fn operands(op: Op<'a>) -> impl ExactSizeIterator<Item = Operand<'a>> {
         let count = op.node().value().operand_count;
         // Exactly count edges were initialized after this node.
         (0..count).map(move |i| unsafe {
-            OpOperand(
+            Operand(
                 op.0.byte_add(OPERANDS_OFFSET - OP_OFFSET)
                     .cast::<UseData>()
                     .add(i),
@@ -464,10 +515,31 @@ impl Context {
     }
 }
 impl<'a> BlockRef<'a> {
-    pub fn terminator(self) -> crate::Terminator<'a> {
+    pub fn terminator(self) -> crate::Terminator<'a, Operand<'a>> {
         self.node().terminator.get()
     }
+    /// Replaces the terminator and updates the use lists of its operands.
+    ///
+    /// Panics if a value or successor belongs to another context.
     pub fn set_terminator(self, term: crate::Terminator<'a>) {
+        let ctx = self.context();
+        for edge in term.successor_edges() {
+            assert!(std::ptr::eq(ctx, edge.destination.context()));
+        }
+        for value in term.operands() {
+            assert!(std::ptr::eq(ctx, value.block().context()));
+        }
+        let term = term.map_operands(
+            ctx,
+            |value| {
+                Operand(NonNull::from(
+                    ctx.arena.alloc(UseData::new(User::Terminator(self), value)),
+                ))
+            },
+            std::convert::identity,
+        );
+        self.terminator().operands().for_each(Operand::detach);
+        term.operands().for_each(Operand::attach);
         self.node().terminator.set(term);
     }
     pub fn edge(self, arguments: &[Value<'a>]) -> crate::Edge<'a> {
@@ -1061,7 +1133,7 @@ impl<'a> Op<'a> {
         // Published operations are never detached from their parent block.
         unsafe { list.next(self.0) }.map(Self::from_node)
     }
-    pub fn operands(self) -> impl ExactSizeIterator<Item = OpOperand<'a>> {
+    pub fn operands(self) -> impl ExactSizeIterator<Item = Operand<'a>> {
         OperationStorage::operands(self)
     }
 }
@@ -1094,8 +1166,33 @@ impl<'a> Value<'a> {
     pub fn use_empty(self) -> bool {
         self.node().first_use.get().is_none()
     }
-    pub fn uses(self) -> impl Iterator<Item = OpOperand<'a>> {
+    pub fn uses(self) -> impl Iterator<Item = Operand<'a>> {
         std::iter::successors(self.node().first_use.get(), |u| u.node().next.get())
+    }
+
+    /// Replaces every use of this value, including uses in terminators.
+    /// Replacing a value with itself leaves its uses unchanged.
+    /// The caller must ensure `replacement` dominates the rewritten uses.
+    ///
+    /// # Panics
+    /// Panics if `replacement` has a different type or belongs to another context.
+    pub fn replace_all_uses_with(self, replacement: Self) {
+        if self == replacement {
+            return;
+        }
+        self.assert_compatible_replacement(replacement);
+        let head = &self.node().first_use;
+        while let Some(operand) = head.get() {
+            operand.relink(replacement);
+        }
+    }
+
+    fn assert_compatible_replacement(self, replacement: Self) {
+        assert_eq!(self.ty(), replacement.ty());
+        assert!(std::ptr::eq(
+            self.block().context(),
+            replacement.block().context()
+        ));
     }
 }
 impl<'a> BlockArgument<'a> {
@@ -1132,44 +1229,51 @@ impl<'a> From<OpResult<'a>> for Value<'a> {
     }
 }
 
-impl<'a> OpOperand<'a> {
-    pub fn owner(self) -> Op<'a> {
-        self.node().owner
+impl<'a> Operand<'a> {
+    pub fn owner(self) -> User<'a> {
+        self.node().owner.get()
     }
     pub fn value(self) -> Value<'a> {
         self.node().value.get()
     }
-    fn attach(self, value: Value<'a>) {
+    fn attach(self) {
         let n = self.node();
-        let head = &value.node().first_use;
+        debug_assert!(n.prev_link.get().is_none());
+        let head = &self.value().node().first_use;
         let next = head.replace(Some(self));
-        n.value.set(value);
         n.next.set(next);
-        n.prev_link.set(NonNull::from(head));
+        n.prev_link.set(Some(NonNull::from(head)));
         if let Some(next) = next {
-            next.node().prev_link.set(NonNull::from(&n.next));
+            next.node().prev_link.set(Some(NonNull::from(&n.next)));
         }
     }
+    fn detach(self) {
+        let n = self.node();
+        let prev = n.prev_link.take().expect("operand is detached");
+        let next = n.next.take();
+        // An attached operand points to the value's head or the predecessor's next cell.
+        unsafe {
+            prev.as_ref().set(next);
+        }
+        if let Some(next) = next {
+            next.node().prev_link.set(Some(prev));
+        }
+    }
+    /// Replaces the referenced value. Panics if this operand belongs to a replaced terminator.
     pub fn set(self, value: Value<'a>) {
+        assert!(self.node().prev_link.get().is_some(), "operand is detached");
         let old = self.value();
         if old == value {
             return;
         }
-        assert_eq!(old.ty(), value.ty());
-        assert!(std::ptr::eq(
-            old.block().node().ctx,
-            value.block().node().ctx
-        ));
-        let n = self.node();
-        let prev = n.prev_link.get();
-        // prev always addresses the live head or the predecessor's next cell.
-        unsafe {
-            prev.as_ref().set(n.next.get());
-        }
-        if let Some(next) = n.next.get() {
-            next.node().prev_link.set(prev);
-        }
-        self.attach(value);
+        old.assert_compatible_replacement(value);
+        self.relink(value);
+    }
+
+    fn relink(self, value: Value<'a>) {
+        self.detach();
+        self.node().value.set(value);
+        self.attach();
     }
 }
 
@@ -1399,6 +1503,11 @@ mod layout_tests {
         let third = b.append_freeze(a).operands().next().unwrap();
         let [x, y] = pair.operands().collect::<Vec<_>>().try_into().unwrap();
         assert_eq!(a.uses().collect::<Vec<_>>(), [third, y, x]);
+        assert_eq!(x.owner(), User::Op(pair));
+        assert_eq!(x.owner().block(), b);
+        let term = User::Terminator(b);
+        assert_eq!(TaggedUser::new(term).get(), term);
+        assert_eq!(term.block(), b);
         y.set(r);
         assert_eq!(a.uses().collect::<Vec<_>>(), [third, x]);
         x.set(r);
@@ -1408,6 +1517,73 @@ mod layout_tests {
         third.set(a);
         assert_eq!(r.uses().collect::<Vec<_>>(), [x, y]);
         assert_eq!(a.uses().collect::<Vec<_>>(), [third]);
+    }
+
+    #[test]
+    fn replace_all_uses_relinks_operations_and_terminators() {
+        use crate::Terminator;
+
+        let ctx = Box::pin_with(Context::new()).unwrap();
+        let entry = ctx.create_block();
+        let exit = ctx.create_block();
+        let ty = ctx.i32_ty();
+        let original = entry.append_argument(ty).value();
+        let replacement = entry.append_argument(ty).value();
+        exit.append_argument(ty);
+        let pair = entry.append_binary(BinOp::Add, original, original);
+        let existing = entry.append_freeze(replacement).operands().next().unwrap();
+        entry.set_terminator(Terminator::Branch(exit.edge(&[original])));
+        exit.set_terminator(Terminator::Return(Some(original)));
+
+        original.replace_all_uses_with(original);
+        assert_eq!(original.uses().count(), 4);
+
+        original.replace_all_uses_with(replacement);
+        original.replace_all_uses_with(replacement);
+        assert!(original.use_empty());
+        assert!(
+            pair.operands()
+                .all(|operand| operand.value() == replacement)
+        );
+        assert_eq!(
+            entry.terminator().successor(0).unwrap().arguments[0].value(),
+            replacement
+        );
+        assert!(
+            matches!(exit.terminator(), Terminator::Return(Some(operand)) if operand.value() == replacement)
+        );
+        assert_eq!(replacement.uses().count(), 5);
+
+        entry.set_terminator(Terminator::Unreachable);
+        exit.set_terminator(Terminator::Unreachable);
+        assert_eq!(replacement.uses().count(), 3);
+        existing.set(original);
+        assert_eq!(original.uses().collect::<Vec<_>>(), [existing]);
+        assert_eq!(replacement.uses().count(), 2);
+    }
+
+    #[test]
+    fn replace_all_uses_rejects_incompatible_values() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let ctx = Box::pin_with(Context::new()).unwrap();
+        let other_ctx = Box::pin_with(Context::new()).unwrap();
+        let block = ctx.create_block();
+        let ty = ctx.i32_ty();
+        let original = block.append_argument(ty).value();
+        let different_type = block.append_argument(ctx.i64_ty()).value();
+        let different_context = other_ctx.create_block().append_argument(ty).value();
+        let operand = block.append_freeze(original).operands().next().unwrap();
+
+        for replacement in [different_type, different_context] {
+            let update = catch_unwind(AssertUnwindSafe(|| {
+                original.replace_all_uses_with(replacement);
+            }));
+            assert!(update.is_err());
+            assert_eq!(operand.value(), original);
+            assert_eq!(original.uses().collect::<Vec<_>>(), [operand]);
+            assert!(replacement.use_empty());
+        }
     }
 
     #[test]

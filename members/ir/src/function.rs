@@ -1,5 +1,5 @@
 //! Function definitions and control flow.
-use crate::{BlockArgument, BlockRef, Context, Symbol, Ty, Value};
+use crate::{BlockArgument, BlockRef, Context, Operand, Symbol, Ty, Value};
 use crate::{Comdat, GlobalLinkage, UnnamedAddress, Visibility};
 use hashbrown::HashMap;
 
@@ -37,25 +37,108 @@ pub enum ParameterExtension {
 
 /// A successor carries one SSA value for each argument of its destination.
 #[derive(Clone, Copy, Debug)]
-pub struct Edge<'a> {
+pub struct Edge<'a, T = Value<'a>> {
     pub destination: BlockRef<'a>,
-    pub arguments: &'a [Value<'a>],
+    pub arguments: &'a [T],
 }
+
+/// Uses `Value` when building a terminator and `Operand` once installed in a block.
 #[derive(Clone, Copy, Debug)]
-pub enum Terminator<'a> {
+pub enum Terminator<'a, T = Value<'a>> {
     Unreachable,
-    Return(Option<Value<'a>>),
-    Branch(Edge<'a>),
+    Return(Option<T>),
+    Branch(Edge<'a, T>),
     Conditional {
-        condition: Value<'a>,
-        yes: Edge<'a>,
-        no: Edge<'a>,
+        condition: T,
+        yes: Edge<'a, T>,
+        no: Edge<'a, T>,
     },
     Switch {
-        value: Value<'a>,
-        default: Edge<'a>,
-        cases: &'a [(Value<'a>, Edge<'a>)],
+        value: T,
+        default: Edge<'a, T>,
+        cases: &'a [(T, Edge<'a, T>)],
     },
+}
+
+impl<'a, T> Terminator<'a, T> {
+    pub fn successor(&self, i: usize) -> Option<&Edge<'a, T>> {
+        match self {
+            Self::Branch(e) if i == 0 => Some(e),
+            Self::Conditional { yes, no, .. } => match i {
+                0 => Some(yes),
+                1 => Some(no),
+                _ => None,
+            },
+            Self::Switch { default, cases, .. } => {
+                if i == 0 {
+                    Some(default)
+                } else {
+                    cases.get(i - 1).map(|(_, e)| e)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn successor_edges(&self) -> impl Iterator<Item = &Edge<'a, T>> {
+        (0..).map_while(|i| self.successor(i))
+    }
+}
+
+impl<'a, T: Copy> Terminator<'a, T> {
+    pub(crate) fn operands(&self) -> impl Iterator<Item = T> {
+        let (direct, cases) = match *self {
+            Self::Unreachable | Self::Branch(_) => (None, &[][..]),
+            Self::Return(value) => (value, &[][..]),
+            Self::Conditional { condition, .. } => (Some(condition), &[][..]),
+            Self::Switch { value, cases, .. } => (Some(value), cases),
+        };
+        direct
+            .into_iter()
+            .chain(cases.iter().map(|&(value, _)| value))
+            .chain(
+                self.successor_edges()
+                    .flat_map(|edge| edge.arguments)
+                    .copied(),
+            )
+    }
+
+    pub(crate) fn map_operands<U>(
+        self,
+        ctx: &'a Context,
+        mut operand: impl FnMut(T) -> U,
+        mut destination: impl FnMut(BlockRef<'a>) -> BlockRef<'a>,
+    ) -> Terminator<'a, U> {
+        let mut edge = |old: Edge<'a, T>, operand: &mut _| Edge {
+            destination: destination(old.destination),
+            arguments: ctx
+                .arena
+                .alloc_slice_fill_iter(old.arguments.iter().copied().map(operand)),
+        };
+        match self {
+            Self::Unreachable => Terminator::Unreachable,
+            Self::Return(value) => Terminator::Return(value.map(operand)),
+            Self::Branch(branch) => Terminator::Branch(edge(branch, &mut operand)),
+            Self::Conditional { condition, yes, no } => Terminator::Conditional {
+                condition: operand(condition),
+                yes: edge(yes, &mut operand),
+                no: edge(no, &mut operand),
+            },
+            Self::Switch {
+                value,
+                default,
+                cases,
+            } => Terminator::Switch {
+                value: operand(value),
+                default: edge(default, &mut operand),
+                cases: ctx.arena.alloc_slice_fill_iter(
+                    cases
+                        .iter()
+                        .map(|&(key, branch)| (operand(key), edge(branch, &mut operand))),
+                ),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -118,39 +201,16 @@ impl<'a> Function<'a> {
         }
         // Layout order need not be dominance order. Resolve uses only once
         // every definition has a new identity.
-        let edge = |e: Edge<'a>| Edge {
-            destination: blocks[&e.destination],
-            arguments: ctx
-                .arena
-                .alloc_slice_fill_iter(e.arguments.iter().map(|v| values[v])),
-        };
         for &old in self.blocks() {
             let new = blocks[&old];
             for operand in new.operations().flat_map(|op| op.operands()) {
                 operand.set(values[&operand.value()]);
             }
-            use Terminator::*;
-            new.set_terminator(match old.terminator() {
-                Unreachable => Unreachable,
-                Return(v) => Return(v.map(|v| values[&v])),
-                Branch(e) => Branch(edge(e)),
-                Conditional { condition, yes, no } => Conditional {
-                    condition: values[&condition],
-                    yes: edge(yes),
-                    no: edge(no),
-                },
-                Switch {
-                    value,
-                    default,
-                    cases,
-                } => Switch {
-                    value: values[&value],
-                    default: edge(default),
-                    cases: ctx
-                        .arena
-                        .alloc_slice_fill_iter(cases.iter().map(|(v, e)| (values[v], edge(*e)))),
-                },
-            });
+            new.set_terminator(old.terminator().map_operands(
+                ctx,
+                |operand| values[&operand.value()],
+                |block| blocks[&block],
+            ));
         }
         Self {
             symbol: self.symbol,
@@ -223,7 +283,7 @@ impl<'a> Function<'a> {
             return None;
         }
         match self.entry().terminator() {
-            Terminator::Return(v) => v,
+            Terminator::Return(v) => v.map(Operand::value),
             _ => None,
         }
     }
@@ -253,7 +313,7 @@ impl<'a> Function<'a> {
                 return Err("duplicate block".into());
             }
         }
-        let check = |e: &Edge<'a>| -> Result<(), String> {
+        let check = |e: &Edge<'a, Operand<'a>>| -> Result<(), String> {
             if !blocks.contains(&e.destination) || e.destination == self.entry() {
                 return Err("invalid branch destination".into());
             }
@@ -261,32 +321,22 @@ impl<'a> Function<'a> {
                 .destination
                 .arguments()
                 .map(|a| a.ty())
-                .eq(e.arguments.iter().map(|v| v.ty()))
+                .eq(e.arguments.iter().map(|operand| operand.value().ty()))
             {
                 return Err("branch argument mismatch".into());
             }
             Ok(())
         };
         for b in &self.blocks {
-            match &b.terminator() {
-                Terminator::Branch(e) => check(e)?,
-                Terminator::Conditional { yes, no, .. } => {
-                    check(yes)?;
-                    check(no)?
-                }
-                Terminator::Switch { default, cases, .. } => {
-                    check(default)?;
-                    for (_, e) in *cases {
-                        check(e)?
-                    }
-                }
-                Terminator::Return(v)
-                    if v.map_or_else(|| self.entry().context().void_ty(), Value::ty)
-                        != self.return_type =>
-                {
-                    return Err("return type mismatch".into());
-                }
-                _ => {}
+            let term = b.terminator();
+            for edge in term.successor_edges() {
+                check(edge)?;
+            }
+            if let Terminator::Return(value) = term
+                && value.map_or_else(|| ctx.void_ty(), |operand| operand.value().ty())
+                    != self.return_type
+            {
+                return Err("return type mismatch".into());
             }
         }
         Ok(())
@@ -317,7 +367,7 @@ fn clone_remaps_loop_and_ssa_values() {
         panic!()
     };
     assert_eq!(edge.destination, cloned);
-    assert_eq!(edge.arguments, &[op.result().value()]);
+    assert_eq!(edge.arguments[0].value(), op.result().value());
     copy.entry().set_terminator(Terminator::Return(None));
     copy.retain_blocks(|_| false);
     assert!(copy.is_single_return());
@@ -342,6 +392,9 @@ fn clone_remaps_switch_and_return() {
     let mut f = Function::new(ctx.symbol("choose"), ctx.i32_ty(), entry);
     f.append_block(exit);
     let copy = f.deep_clone();
+    assert_eq!(key.uses().count(), 2);
+    assert_eq!(zero.uses().count(), 2);
+    assert_eq!(param.uses().count(), 1);
     copy.verify().unwrap();
     let Terminator::Switch {
         value,
@@ -352,11 +405,74 @@ fn clone_remaps_switch_and_return() {
         panic!()
     };
     let dest = copy.blocks()[1];
-    assert_eq!(value, copy.parameters().next().unwrap().value());
+    assert_eq!(value.value(), copy.parameters().next().unwrap().value());
     assert_eq!(default.destination, dest);
-    assert_eq!(default.arguments, &[value]);
-    assert_eq!(cases[0].0.block(), copy.entry());
+    assert_eq!(default.arguments[0].value(), value.value());
+    assert_eq!(cases[0].0.value().block(), copy.entry());
     assert_eq!(cases[0].1.destination, dest);
-    assert_eq!(cases[0].1.arguments, &[cases[0].0]);
-    assert!(matches!(dest.terminator(),Terminator::Return(Some(v)) if v.block()==dest));
+    assert_eq!(cases[0].1.arguments[0].value(), cases[0].0.value());
+    assert!(matches!(dest.terminator(), Terminator::Return(Some(v)) if v.value().block() == dest));
+    copy.entry().set_terminator(Terminator::Unreachable);
+    assert!(value.value().use_empty());
+    assert!(cases[0].0.value().use_empty());
+    assert_eq!(key.uses().count(), 2);
+    assert_eq!(zero.uses().count(), 2);
+}
+
+#[test]
+fn replacing_terminator_updates_uses_and_cfg_values() {
+    use crate::{User, analysis::ControlFlowGraph};
+    use pin_init::PtrPinWith;
+
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let exit = ctx.create_block();
+    let condition = entry.append_argument(ctx.i1_ty()).value();
+    let value = entry.append_argument(ctx.i32_ty()).value();
+    let replacement = entry.append_argument(ctx.i32_ty()).value();
+    let param = exit.append_argument(ctx.i32_ty());
+    exit.append_argument(ctx.i32_ty());
+    let op_use = entry.append_freeze(value).operands().next().unwrap();
+    let mut f = Function::new(ctx.symbol("choose"), ctx.i32_ty(), entry);
+    f.append_block(exit);
+    exit.set_terminator(Terminator::Return(Some(param.value())));
+    entry.set_terminator(Terminator::Conditional {
+        condition,
+        yes: exit.edge(&[value, value]),
+        no: exit.edge(&[value, replacement]),
+    });
+    let Terminator::Conditional { yes, .. } = entry.terminator() else {
+        panic!("expected a conditional branch");
+    };
+    let first = yes.arguments[0];
+    assert_ne!(first, yes.arguments[1]);
+    assert_eq!(first.owner(), User::Terminator(entry));
+    assert_eq!(value.uses().count(), 4);
+    value
+        .uses()
+        .find(|&operand| operand == first)
+        .unwrap()
+        .set(replacement);
+    assert_eq!(yes.arguments[0].value(), replacement);
+    assert_eq!(yes.arguments[1].value(), value);
+    let cfg = ControlFlowGraph::new(&f);
+    let incoming = cfg
+        .graph(&f)
+        .incoming_values(param)
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    assert_eq!(incoming, [replacement, value]);
+
+    entry.set_terminator(Terminator::Return(Some(value)));
+    assert_eq!(value.uses().count(), 2);
+    assert!(replacement.use_empty());
+    assert!(condition.use_empty());
+    entry.set_terminator(Terminator::Unreachable);
+    assert_eq!(value.uses().collect::<Vec<_>>(), [op_use]);
+    assert_eq!(param.value().uses().count(), 1);
+
+    let stale_update = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| first.set(value)));
+    assert!(stale_update.is_err());
+    assert_eq!(value.uses().collect::<Vec<_>>(), [op_use]);
+    assert!(replacement.use_empty());
 }
