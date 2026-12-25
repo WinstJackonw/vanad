@@ -1,27 +1,7 @@
-use crate::{BlockArgument, BlockRef, Edge, Function, Terminator, Value};
+use crate::{BlockArgument, BlockRef, Function, Value};
 use hashbrown::HashMap;
 use vanad_support::graph::{Graph, InverseGraph};
 
-impl<'c> Terminator<'c> {
-    pub fn successor(&self, i: usize) -> Option<&Edge<'c>> {
-        match self {
-            Self::Branch(e) if i == 0 => Some(e),
-            Self::Conditional { yes, no, .. } => match i {
-                0 => Some(yes),
-                1 => Some(no),
-                _ => None,
-            },
-            Self::Switch { default, cases, .. } => {
-                if i == 0 {
-                    Some(default)
-                } else {
-                    cases.get(i - 1).map(|(_, e)| e)
-                }
-            }
-            _ => None,
-        }
-    }
-}
 impl<'c> Graph for Function<'c> {
     type Node = BlockRef<'c>;
     fn successors(&self, node: Self::Node) -> impl Iterator<Item = Self::Node> + '_ {
@@ -89,12 +69,8 @@ impl<'c> CfgGraph<'_, 'c> {
             .iter()
             .map(move |&edge| {
                 let term = edge.source.terminator();
-                (
-                    edge,
-                    term.successor(edge.successor_index as usize)
-                        .unwrap()
-                        .arguments[arg.index()],
-                )
+                let successor = term.successor(edge.successor_index as usize).unwrap();
+                (edge, successor.arguments[arg.index()].value())
             })
     }
 }

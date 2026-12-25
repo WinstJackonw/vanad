@@ -201,10 +201,8 @@ impl<'a> Solver<'a> {
                 let key = self.get(value);
                 let Literal(x) = key else { return key };
                 for (i, (case, _)) in cases.iter().enumerate() {
-                    match self.get(*case) {
-                        Literal(y) if y == x => return Literal(i as u128 + 1),
-                        Literal(_) => {}
-                        other => return other,
+                    if *case == x {
+                        return Literal(i as u128 + 1);
                     }
                 }
                 Literal(0)

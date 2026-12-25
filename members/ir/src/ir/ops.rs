@@ -65,6 +65,7 @@ pub enum OpKind<'a> {
 pub enum Callee<'a> {
     Direct(crate::Symbol<'a>),
     /// Function pointer is stored in operand.
+    /// unsupported
     Indirect,
 }
 
@@ -107,8 +108,11 @@ pub enum CastOp {
     FPToSI,
     UIToFP,
     SIToFP,
+    // unsupported
     FPTrunc,
+    /// as above
     FPExt,
+    /// No Pointer Casts
     PtrToInt,
     IntToPtr,
     Bitcast,
@@ -558,7 +562,7 @@ impl<'a> BlockRef<'a> {
         self,
         value: Value<'a>,
         default: crate::Edge<'a>,
-        cases: &[(Value<'a>, crate::Edge<'a>)],
+        cases: &[(u128, crate::Edge<'a>)],
     ) {
         self.set_terminator(crate::Terminator::Switch {
             value,
@@ -1144,6 +1148,15 @@ impl<'a> Op<'a> {
             self.result().value().use_empty(),
             "instruction result still has uses"
         );
+        self.unlink();
+        self.detach_operands();
+    }
+
+    pub(crate) fn detach_operands(self) {
+        self.operands().for_each(Operand::detach);
+    }
+
+    pub(crate) fn unlink(self) {
         let mut list = self.block().node().operations.borrow_mut();
         assert!(
             !list.can_insert(self.node()),
@@ -1151,7 +1164,6 @@ impl<'a> Op<'a> {
         );
         // Each instruction can only be linked in its original block.
         unsafe { list.remove_raw(self.0) };
-        self.operands().for_each(Operand::detach);
     }
 
     pub fn previous(self) -> Option<Self> {

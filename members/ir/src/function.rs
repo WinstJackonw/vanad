@@ -56,7 +56,7 @@ pub enum Terminator<'a, T = Value<'a>> {
     Switch {
         value: T,
         default: Edge<'a, T>,
-        cases: &'a [(T, Edge<'a, T>)],
+        cases: &'a [(u128, Edge<'a, T>)],
     },
 }
 
@@ -87,20 +87,17 @@ impl<'a, T> Terminator<'a, T> {
 
 impl<'a, T: Copy> Terminator<'a, T> {
     pub(crate) fn operands(&self) -> impl Iterator<Item = T> {
-        let (direct, cases) = match *self {
-            Self::Unreachable | Self::Branch(_) => (None, &[][..]),
-            Self::Return(value) => (value, &[][..]),
-            Self::Conditional { condition, .. } => (Some(condition), &[][..]),
-            Self::Switch { value, cases, .. } => (Some(value), cases),
+        let direct = match *self {
+            Self::Unreachable | Self::Branch(_) => None,
+            Self::Return(value) => value,
+            Self::Conditional { condition, .. } => Some(condition),
+            Self::Switch { value, .. } => Some(value),
         };
-        direct
-            .into_iter()
-            .chain(cases.iter().map(|&(value, _)| value))
-            .chain(
-                self.successor_edges()
-                    .flat_map(|edge| edge.arguments)
-                    .copied(),
-            )
+        direct.into_iter().chain(
+            self.successor_edges()
+                .flat_map(|edge| edge.arguments)
+                .copied(),
+        )
     }
 
     pub(crate) fn map_operands<U>(
@@ -134,7 +131,7 @@ impl<'a, T: Copy> Terminator<'a, T> {
                 cases: ctx.arena.alloc_slice_fill_iter(
                     cases
                         .iter()
-                        .map(|&(key, branch)| (operand(key), edge(branch, &mut operand))),
+                        .map(|&(key, branch)| (key, edge(branch, &mut operand))),
                 ),
             },
         }
@@ -249,11 +246,18 @@ impl<'a> Function<'a> {
     pub fn entry(&self) -> BlockRef<'a> {
         self.blocks[0]
     }
+    pub(crate) fn prepend_entry(&mut self, entry: BlockRef<'a>) {
+        assert!(std::ptr::eq(self.context(), entry.context()));
+        self.blocks.insert(0, entry);
+    }
     pub fn return_type(&self) -> Ty<'a> {
         self.return_type
     }
     pub fn blocks(&self) -> &[BlockRef<'a>] {
         &self.blocks
+    }
+    pub(crate) fn retain_blocks(&mut self, keep: impl FnMut(&BlockRef<'a>) -> bool) {
+        self.blocks.retain(keep);
     }
     pub fn append_block(&mut self, block: BlockRef<'a>) {
         assert!(std::ptr::eq(self.context(), block.context()));
@@ -382,12 +386,12 @@ fn clone_remaps_switch_and_return() {
     let exit = ctx.create_block();
     let param = exit.append_argument(ctx.i32_ty()).value();
     exit.set_terminator(Terminator::Return(Some(param)));
-    entry.set_switch(key, exit.edge(&[key]), &[(zero, exit.edge(&[zero]))]);
+    entry.set_switch(key, exit.edge(&[key]), &[(0, exit.edge(&[zero]))]);
     let mut f = Function::new(ctx.symbol("choose"), ctx.i32_ty(), entry);
     f.append_block(exit);
     let copy = f.deep_clone();
     assert_eq!(key.uses().count(), 2);
-    assert_eq!(zero.uses().count(), 2);
+    assert_eq!(zero.uses().count(), 1);
     assert_eq!(param.uses().count(), 1);
     copy.verify().unwrap();
     let Terminator::Switch {
@@ -402,15 +406,14 @@ fn clone_remaps_switch_and_return() {
     assert_eq!(value.value(), copy.parameters().next().unwrap().value());
     assert_eq!(default.destination, dest);
     assert_eq!(default.arguments[0].value(), value.value());
-    assert_eq!(cases[0].0.value().block(), copy.entry());
+    assert_eq!(cases[0].0, 0);
     assert_eq!(cases[0].1.destination, dest);
-    assert_eq!(cases[0].1.arguments[0].value(), cases[0].0.value());
+    assert_eq!(cases[0].1.arguments[0].value().block(), copy.entry());
     assert!(matches!(dest.terminator(), Terminator::Return(Some(v)) if v.value().block() == dest));
     copy.entry().set_terminator(Terminator::Unreachable);
     assert!(value.value().use_empty());
-    assert!(cases[0].0.value().use_empty());
     assert_eq!(key.uses().count(), 2);
-    assert_eq!(zero.uses().count(), 2);
+    assert_eq!(zero.uses().count(), 1);
 }
 
 #[test]
