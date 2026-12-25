@@ -520,7 +520,8 @@ impl<'a> BlockRef<'a> {
     }
     /// Replaces the terminator and updates the use lists of its operands.
     ///
-    /// Panics if a value or successor belongs to another context.
+    /// Panics if a value or successor belongs to another context or if an input value
+    /// is the result of an erased instruction.
     pub fn set_terminator(self, term: crate::Terminator<'a>) {
         let ctx = self.context();
         for edge in term.successor_edges() {
@@ -528,6 +529,7 @@ impl<'a> BlockRef<'a> {
         }
         for value in term.operands() {
             assert!(std::ptr::eq(ctx, value.block().context()));
+            value.assert_live();
         }
         let term = term.map_operands(
             ctx,
@@ -971,15 +973,15 @@ impl<'a> BlockRef<'a> {
         inputs: &[Value<'a>],
         before: Option<Op<'a>>,
     ) -> Op<'a> {
-        assert!(before.is_none_or(|op| op.block() == self));
+        assert!(before.is_none_or(|op| op.block() == self && op.is_linked()));
         let b = self.node();
         for v in inputs {
             assert!(std::ptr::eq(b.ctx, v.block().node().ctx));
+            v.assert_live();
         }
         let op = OperationStorage::allocate(self, kind, ty, inputs);
         unsafe {
-            // The new node is unlinked. The checked position belongs to this
-            // block, and all operations remain linked for the context lifetime.
+            // The new node is unlinked and the checked position is linked in this block.
             let mut operations = b.operations.borrow_mut();
             match before {
                 Some(position) => operations.insert_before_raw(position.0, op.0),
@@ -1123,14 +1125,45 @@ impl<'a> Op<'a> {
     pub fn kind(self) -> OpKind<'a> {
         self.node().value().kind
     }
+    fn is_linked(self) -> bool {
+        let list = self.block().node().operations.borrow();
+        !list.can_insert(self.node())
+    }
+
+    /// Erases this instruction from its block and detaches its operands from their use lists.
+    /// Its storage remains in the context arena. Its result cannot be used as an input.
+    ///
+    /// # Panics
+    /// Panics if the result has uses or the instruction has already been erased.
+    pub fn erase(self) {
+        assert!(
+            self.result().value().use_empty(),
+            "instruction result still has uses"
+        );
+        let mut list = self.block().node().operations.borrow_mut();
+        assert!(
+            !list.can_insert(self.node()),
+            "instruction is already erased"
+        );
+        // Each instruction can only be linked in its original block.
+        unsafe { list.remove_raw(self.0) };
+        self.operands().for_each(Operand::detach);
+    }
+
     pub fn previous(self) -> Option<Self> {
         let list = self.block().node().operations.borrow();
-        // Published operations are never detached from their parent block.
+        if list.can_insert(self.node()) {
+            return None;
+        }
+        // A linked instruction belongs to its original block.
         unsafe { list.prev(self.0) }.map(Self::from_node)
     }
     pub fn next(self) -> Option<Self> {
         let list = self.block().node().operations.borrow();
-        // Published operations are never detached from their parent block.
+        if list.can_insert(self.node()) {
+            return None;
+        }
+        // A linked instruction belongs to its original block.
         unsafe { list.next(self.0) }.map(Self::from_node)
     }
     pub fn operands(self) -> impl ExactSizeIterator<Item = Operand<'a>> {
@@ -1175,7 +1208,8 @@ impl<'a> Value<'a> {
     /// The caller must ensure `replacement` dominates the rewritten uses.
     ///
     /// # Panics
-    /// Panics if `replacement` has a different type or belongs to another context.
+    /// Panics if `replacement` has a different type, belongs to another context,
+    /// or is the result of an erased instruction.
     pub fn replace_all_uses_with(self, replacement: Self) {
         if self == replacement {
             return;
@@ -1193,6 +1227,16 @@ impl<'a> Value<'a> {
             self.block().context(),
             replacement.block().context()
         ));
+        replacement.assert_live();
+    }
+
+    fn assert_live(self) {
+        if let Some(op) = self.get_defining_op() {
+            assert!(
+                op.is_linked(),
+                "cannot use the result of an erased instruction"
+            );
+        }
     }
 }
 impl<'a> BlockArgument<'a> {
@@ -1259,7 +1303,11 @@ impl<'a> Operand<'a> {
             next.node().prev_link.set(Some(prev));
         }
     }
-    /// Replaces the referenced value. Panics if this operand belongs to a replaced terminator.
+    /// Replaces the referenced value.
+    ///
+    /// Panics if this operand belongs to a replaced terminator or erased instruction.
+    /// The replacement must have the same type, belong to the same context, and
+    /// come from a block argument or a live instruction.
     pub fn set(self, value: Value<'a>) {
         assert!(self.node().prev_link.get().is_some(), "operand is detached");
         let old = self.value();
@@ -1517,6 +1565,101 @@ mod layout_tests {
         third.set(a);
         assert_eq!(r.uses().collect::<Vec<_>>(), [x, y]);
         assert_eq!(a.uses().collect::<Vec<_>>(), [third]);
+    }
+
+    #[test]
+    fn erase_unlinks_instruction_and_all_its_operands() {
+        let ctx = Box::pin_with(Context::new()).unwrap();
+        let block = ctx.create_block();
+        let ty = ctx.i32_ty();
+        let lhs = block.append_argument(ty).value();
+        let rhs = block.append_argument(ty).value();
+        let first = block.append_freeze(lhs);
+        let erased = block.append_call("f", ctx.void_ty(), &[lhs, lhs, rhs]);
+        let last = block.append_freeze(lhs);
+
+        erased.erase();
+        assert!(block.operations().eq([first, last]));
+        assert_eq!(first.next(), Some(last));
+        assert_eq!(last.previous(), Some(first));
+        assert_eq!(erased.previous(), None);
+        assert_eq!(erased.next(), None);
+        assert!(lhs.uses().eq(last.operands().chain(first.operands())));
+        assert!(rhs.use_empty());
+
+        first.erase();
+        assert_eq!(last.previous(), None);
+        last.erase();
+        assert!(block.operations().next().is_none());
+        assert!(lhs.use_empty());
+    }
+
+    #[test]
+    fn erase_checks_result_uses_before_mutating() {
+        use crate::Terminator;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let ctx = Box::pin_with(Context::new()).unwrap();
+        let block = ctx.create_block();
+        let input = block.append_argument(ctx.i32_ty()).value();
+        let producer = block.append_freeze(input);
+        let result = producer.result().value();
+        let consumer = block.append_freeze(result);
+        block.set_terminator(Terminator::Return(Some(result)));
+
+        assert!(catch_unwind(AssertUnwindSafe(|| producer.erase())).is_err());
+        assert!(block.operations().eq([producer, consumer]));
+        assert!(input.uses().eq(producer.operands()));
+        assert_eq!(result.uses().count(), 2);
+
+        consumer.erase();
+        assert!(catch_unwind(AssertUnwindSafe(|| producer.erase())).is_err());
+        assert!(block.operations().eq([producer]));
+        assert!(input.uses().eq(producer.operands()));
+        assert_eq!(result.uses().count(), 1);
+
+        block.set_terminator(Terminator::Return(None));
+        producer.erase();
+        assert!(input.use_empty());
+        assert!(block.operations().next().is_none());
+    }
+
+    #[test]
+    fn erased_instruction_handles_cannot_change_links() {
+        use crate::Terminator;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let ctx = Box::pin_with(Context::new()).unwrap();
+        let block = ctx.create_block();
+        let ty = ctx.i32_ty();
+        let input = block.append_argument(ty).value();
+        let erased = block.append_freeze(input);
+        let detached = erased.operands().next().unwrap();
+        let result = erased.result().value();
+        let live = block.append_freeze(input);
+        let attached = live.operands().next().unwrap();
+        erased.erase();
+
+        let edits: [&dyn Fn(); 7] = [
+            &|| erased.erase(),
+            &|| detached.set(input),
+            &|| attached.set(result),
+            &|| input.replace_all_uses_with(result),
+            &|| block.set_terminator(Terminator::Return(Some(result))),
+            &|| {
+                block.insert_constant(ty, Constant::Undef, Some(erased));
+            },
+            &|| {
+                block.append_freeze(result);
+            },
+        ];
+        for edit in edits {
+            assert!(catch_unwind(AssertUnwindSafe(edit)).is_err());
+        }
+        assert!(block.operations().eq([live]));
+        assert!(input.uses().eq([attached]));
+        assert!(result.use_empty());
+        assert!(matches!(block.terminator(), Terminator::Unreachable));
     }
 
     #[test]

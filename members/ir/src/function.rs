@@ -259,10 +259,6 @@ impl<'a> Function<'a> {
         assert!(std::ptr::eq(self.context(), block.context()));
         self.blocks.push(block);
     }
-    pub fn retain_blocks(&mut self, mut keep: impl FnMut(BlockRef<'a>) -> bool) {
-        let entry = self.entry();
-        self.blocks.retain(|&b| b == entry || keep(b));
-    }
     pub fn parameters(&self) -> impl Iterator<Item = BlockArgument<'a>> + use<'a> {
         self.entry().arguments()
     }
@@ -369,8 +365,6 @@ fn clone_remaps_loop_and_ssa_values() {
     assert_eq!(edge.destination, cloned);
     assert_eq!(edge.arguments[0].value(), op.result().value());
     copy.entry().set_terminator(Terminator::Return(None));
-    copy.retain_blocks(|_| false);
-    assert!(copy.is_single_return());
     assert!(matches!(entry.terminator(), Terminator::Branch(_)));
     f.verify().unwrap();
 }
