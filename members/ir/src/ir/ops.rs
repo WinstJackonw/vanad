@@ -22,9 +22,13 @@ pub enum OpKind<'a> {
     AtomicRmw(AtomicRmwOp, AtomicAccess),
     /// unsupported.
     CmpXchg(CompareExchange),
+    /// unsupported
     ExtractValue(&'a [u32]),
+    /// unsupported for now
     ExtractElement,
+    /// as above
     InsertElement,
+    /// as above
     ShuffleVector,
     InsertValue(&'a [u32]),
     /// unsupported.
