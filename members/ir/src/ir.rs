@@ -1,5 +1,7 @@
+pub mod equivalence;
 pub mod globals;
 pub mod ops;
+pub mod traits;
 
 use std::ptr::NonNull;
 
@@ -7,7 +9,6 @@ use vanad_support::trailing::{Trailing, slice_from};
 
 /// Handle to an interned type. Its pointer is valid while the owning context lives.
 ///
-#[doc = include_str!("../tests/ty_lifetime.md")]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ty<'ctx>(

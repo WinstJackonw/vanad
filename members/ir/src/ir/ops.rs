@@ -342,8 +342,8 @@ struct BlockData<'a> {
 type OpNode<'a> = Node<OpData<'a>>;
 
 /// Per-call state is independent of the hashable operation kind.
-#[derive(Clone, Copy, Default)]
-struct CallData<'a> {
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CallData<'a> {
     extensions: &'a [(usize, crate::ParameterExtension)],
     variadic_fixed_count: Option<usize>,
     return_extension: Option<crate::ParameterExtension>,
@@ -1033,7 +1033,7 @@ impl<'a> Op<'a> {
         });
     }
 
-    fn call_data(self) -> CallData<'a> {
+    pub(crate) fn call_data(self) -> CallData<'a> {
         self.node().value().call.map(Cell::get).unwrap_or_default()
     }
     fn call_cell(self) -> &'a Cell<CallData<'a>> {
@@ -1188,6 +1188,9 @@ impl<'a> Op<'a> {
 }
 
 impl<'a> Value<'a> {
+    pub(crate) fn identity(self) -> usize {
+        self.0.addr().get()
+    }
     #[inline]
     pub fn ty(self) -> Ty<'a> {
         self.node().ty()
