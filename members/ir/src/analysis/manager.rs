@@ -1,4 +1,4 @@
-use super::ControlFlowGraph;
+use super::{ControlFlowGraph, DominanceFrontier, DominatorTree};
 use crate::Function;
 use std::cell::OnceCell;
 
@@ -7,8 +7,10 @@ use std::cell::OnceCell;
 pub enum PreservedAnalyses {
     /// Discard all cached analyses. Use this when unsure.
     None,
-    /// Preserve the CFG only. Block identities and each block's ordered list
-    /// of successor destinations must be unchanged. Edge arguments may change.
+    /// Preserve the CFG and every analysis depending only on its topology, such
+    /// as `ControlFlowGraph`, `DominatorTree`, and `DominanceFrontier`. Block
+    /// identities, the entry block, and each block's ordered list of successor
+    /// destinations must be unchanged. Edge arguments may change.
     Cfg,
     /// Preserve every cached analysis, for example after a read-only pass.
     All,
@@ -18,14 +20,29 @@ pub enum PreservedAnalyses {
 #[derive(Default)]
 pub struct FunctionAnalysisManager<'c> {
     cfg: OnceCell<ControlFlowGraph<'c>>,
+    dom_tree: OnceCell<DominatorTree<'c>>,
+    dom_frontier: OnceCell<DominanceFrontier<'c>>,
 }
 impl<'c> FunctionAnalysisManager<'c> {
     pub fn cfg(&self, f: &Function<'c>) -> &ControlFlowGraph<'c> {
         self.cfg.get_or_init(|| ControlFlowGraph::new(f))
     }
+    pub fn dominator_tree(&self, f: &Function<'c>) -> &DominatorTree<'c> {
+        self.dom_tree
+            .get_or_init(|| DominatorTree::new(f, self.cfg(f)))
+    }
+    pub fn dominance_frontier(&self, f: &Function<'c>) -> &DominanceFrontier<'c> {
+        self.dom_frontier
+            .get_or_init(|| DominanceFrontier::new(f, self.dominator_tree(f)))
+    }
     pub fn invalidate(&mut self, preserved: PreservedAnalyses) {
-        if matches!(preserved, PreservedAnalyses::None) {
-            self.cfg.take();
+        match preserved {
+            PreservedAnalyses::None => {
+                self.cfg.take();
+                self.dom_tree.take();
+                self.dom_frontier.take();
+            }
+            PreservedAnalyses::Cfg | PreservedAnalyses::All => {}
         }
     }
 }
