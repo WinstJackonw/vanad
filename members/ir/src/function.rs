@@ -3,7 +3,7 @@ use crate::{BlockArgument, BlockRef, Context, Operand, Symbol, Ty, Value};
 use crate::{Comdat, GlobalLinkage, UnnamedAddress, Visibility};
 use hashbrown::HashMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CallingConvention(u16);
 
 impl CallingConvention {
@@ -29,7 +29,7 @@ pub struct FunctionProperties {
     pub dso_local: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParameterExtension {
     Sign = 24,
     Zero = 34,
