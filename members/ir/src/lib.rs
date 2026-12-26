@@ -14,7 +14,7 @@ pub mod pass {
     pub mod cleanup;
     pub mod cse;
     pub mod gvn;
-    pub mod inline;
+    // pub mod inline;
     pub mod mem2reg;
     pub mod remove_dead_block;
     pub mod sccp;
