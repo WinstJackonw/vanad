@@ -1,17 +1,35 @@
 use std::hash::{Hash, Hasher};
 
-use super::ops::Op;
+use super::{
+    Ty,
+    ops::{CallData, Op, OpKind},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OperationSignature<'a> {
+    kind: OpKind<'a>,
+    ty: Ty<'a>,
+    flags: u64,
+    call_data: CallData<'a>,
+}
+
+impl<'a> From<Op<'a>> for OperationSignature<'a> {
+    fn from(op: Op<'a>) -> Self {
+        Self {
+            kind: op.kind(),
+            ty: op.result().value().ty(),
+            flags: op.flags(),
+            call_data: op.call_data(),
+        }
+    }
+}
 
 pub struct OperationEquivalence;
 
 /// No Location Checking, No MemoryEffect
 impl OperationEquivalence {
     pub fn is_equivalent<'a>(lhs: Op<'a>, rhs: Op<'a>) -> bool {
-        if lhs.kind() != rhs.kind()
-            || lhs.result().value().ty() != rhs.result().value().ty()
-            || lhs.flags() != rhs.flags()
-            || lhs.call_data() != rhs.call_data()
-        {
+        if OperationSignature::from(lhs) != OperationSignature::from(rhs) {
             return false;
         }
         let mut lhs_operands = lhs.operands();
@@ -35,10 +53,7 @@ impl OperationEquivalence {
     }
 
     pub fn hash<H: Hasher>(op: Op<'_>, state: &mut H) {
-        op.kind().hash(state);
-        op.result().value().ty().hash(state);
-        op.flags().hash(state);
-        op.call_data().hash(state);
+        OperationSignature::from(op).hash(state);
         let mut operands = op.operands();
         let count = operands.len();
         count.hash(state);

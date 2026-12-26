@@ -357,7 +357,7 @@ struct OpData<'a> {
     call: Option<&'a Cell<CallData<'a>>>,
     operand_count: usize,
     symbol: Cell<Option<crate::Symbol<'a>>>,
-    block: BlockRef<'a>,
+    block: Cell<BlockRef<'a>>,
     kind: OpKind<'a>,
 }
 
@@ -477,7 +477,7 @@ impl<'a> OperationStorage<'a> {
                         .then(|| &*ctx.arena.alloc(Cell::default())),
                     operand_count: inputs.len(),
                     symbol: Cell::default(),
-                    block,
+                    block: Cell::new(block),
                     kind,
                 }),
             });
@@ -988,14 +988,18 @@ impl<'a> BlockRef<'a> {
             v.assert_live();
         }
         let op = OperationStorage::allocate(self, kind, ty, inputs);
+        self.insert_unlinked(op, before);
+        op
+    }
+
+    fn insert_unlinked(self, op: Op<'a>, before: Option<Op<'a>>) {
         unsafe {
-            // The new node is unlinked and the checked position is linked in this block.
-            let mut operations = b.operations.borrow_mut();
+            // The node is unlinked and the checked position is linked in this block.
+            let mut operations = self.node().operations.borrow_mut();
             match before {
                 Some(position) => operations.insert_before_raw(position.0, op.0),
                 None => operations.push_back_raw(op.0),
             }
-            op
         }
     }
 }
@@ -1043,7 +1047,7 @@ impl<'a> Op<'a> {
         OperationStorage::result(self)
     }
     pub fn block(self) -> BlockRef<'a> {
-        self.node().value().block
+        self.node().value().block.get()
     }
     /// LLVM call fast-math bits, independent of tail-call markers.
     pub fn call_fast_math(self) -> u8 {
@@ -1162,8 +1166,18 @@ impl<'a> Op<'a> {
             !list.can_insert(self.node()),
             "instruction is already erased"
         );
-        // Each instruction can only be linked in its original block.
+        // A linked instruction belongs to the block recorded on the node.
         unsafe { list.remove_raw(self.0) };
+    }
+
+    /// Relocates an instruction, preserving its result and operand handles.
+    /// The caller must preserve SSA dominance for the instruction and its users.
+    pub(crate) fn move_before(self, block: BlockRef<'a>, before: Option<Op<'a>>) {
+        assert!(std::ptr::eq(self.block().context(), block.context()));
+        assert!(before.is_none_or(|op| op != self && op.block() == block && op.is_linked()));
+        self.unlink();
+        self.node().value().block.set(block);
+        block.insert_unlinked(self, before);
     }
 
     pub fn previous(self) -> Option<Self> {
@@ -1171,7 +1185,7 @@ impl<'a> Op<'a> {
         if list.can_insert(self.node()) {
             return None;
         }
-        // A linked instruction belongs to its original block.
+        // A linked instruction belongs to the block recorded on the node.
         unsafe { list.prev(self.0) }.map(Self::from_node)
     }
     pub fn next(self) -> Option<Self> {
@@ -1179,7 +1193,7 @@ impl<'a> Op<'a> {
         if list.can_insert(self.node()) {
             return None;
         }
-        // A linked instruction belongs to its original block.
+        // A linked instruction belongs to the block recorded on the node.
         unsafe { list.next(self.0) }.map(Self::from_node)
     }
     pub fn operands(self) -> impl ExactSizeIterator<Item = Operand<'a>> {
