@@ -204,3 +204,81 @@ fn keeps_volatile_escaping_and_multi_element_slots() {
     assert_eq!(entry.operations().collect::<Vec<_>>(), before);
     function.verify().unwrap();
 }
+
+#[test]
+fn removes_unused_alloca_with_dynamic_count() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let count = entry.append_argument(ctx.i32_ty()).value();
+    entry.append_alloca(ctx.i32_ty(), count, 4);
+    let mut function = Function::single("unused", entry, None);
+    function.verify().unwrap();
+    assert!(matches!(
+        Mem2Reg.run_with_analyses(&mut function, &mut FunctionAnalysisManager::default()),
+        PreservedAnalyses::Cfg
+    ));
+    assert!(entry.operations().next().is_none());
+    function.verify().unwrap();
+}
+
+#[test]
+fn single_block_forwards_in_program_order() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let one = word(&ctx, entry, 1);
+    let two = word(&ctx, entry, 2);
+    let ptr = entry.append_alloca(ctx.i32_ty(), one, 4).result().value();
+    let load = || {
+        entry
+            .append_load(ptr, ctx.i32_ty(), 4, false)
+            .result()
+            .value()
+    };
+    let initial = load();
+    entry.append_store(ptr, one, 4, false);
+    let first = load();
+    entry.append_store(ptr, two, 4, false);
+    let last = load();
+    let call = entry.append_call("consume", ctx.void_ty(), &[initial, first]);
+    let mut function = Function::single("ordered", entry, Some(last));
+    Mem2Reg.run(&mut function);
+    function.verify().unwrap();
+    let mut args = call.operands();
+    assert_undef(args.next().unwrap().value());
+    assert_eq!(args.next().unwrap().value(), one);
+    assert_eq!(returned(entry), two);
+}
+
+#[test]
+fn single_block_loop_reads_previous_store() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let entry = ctx.create_block();
+    let body = ctx.create_block();
+    let exit = ctx.create_block();
+    let condition = entry.append_argument(ctx.i1_ty()).value();
+    let one = word(&ctx, entry, 1);
+    let ptr = entry.append_alloca(ctx.i32_ty(), one, 4).result().value();
+    entry.set_terminator(Terminator::Branch(body.edge(&[])));
+    let old = body
+        .append_load(ptr, ctx.i32_ty(), 4, false)
+        .result()
+        .value();
+    body.append_store(ptr, one, 4, false);
+    body.set_terminator(Terminator::Conditional {
+        condition,
+        yes: body.edge(&[]),
+        no: exit.edge(&[]),
+    });
+    exit.set_terminator(Terminator::Return(Some(old)));
+    let mut function = Function::new(ctx.symbol("local_loop"), ctx.i32_ty(), entry);
+    function.append_block(body);
+    function.append_block(exit);
+    Mem2Reg.run(&mut function);
+    function.verify().unwrap();
+    assert_eq!(returned(exit), body.arguments().next().unwrap().value());
+    assert_undef(entry.terminator().successor(0).unwrap().arguments[0].value());
+    assert_eq!(
+        body.terminator().successor(0).unwrap().arguments[0].value(),
+        one
+    );
+}

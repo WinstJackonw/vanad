@@ -8,6 +8,7 @@ use crate::{
 use hashbrown::HashMap;
 
 mod motion;
+pub(super) use motion::can_move;
 
 /// Eliminates redundant scalar computations and schedules movable instructions.
 pub struct GVN;

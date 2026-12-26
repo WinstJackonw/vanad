@@ -4,7 +4,7 @@ use crate::{
 };
 use hashbrown::{HashMap, HashSet};
 
-pub(super) fn can_move(op: Op<'_>) -> bool {
+pub(in crate::pass) fn can_move(op: Op<'_>) -> bool {
     use BinOp::*;
     // A placement can execute on paths where the instruction did not run before.
     // Only operations that can be speculated belong here.
