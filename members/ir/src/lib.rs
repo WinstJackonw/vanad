@@ -3,6 +3,7 @@ mod ir;
 
 pub use context::Context;
 pub mod module;
+pub mod ll;
 pub use ir::{Ty, Type, equivalence::OperationEquivalence, globals::*, ops::*};
 pub use module::{FunctionMut, GlobalAttributes, GlobalVariable, Module, ModuleSymbol};
 // pub mod aarch64;
