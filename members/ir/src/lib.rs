@@ -2,8 +2,8 @@ mod context;
 mod ir;
 
 pub use context::Context;
-pub mod module;
 pub mod ll;
+pub mod module;
 pub use ir::{Ty, Type, equivalence::OperationEquivalence, globals::*, ops::*};
 pub use module::{FunctionMut, GlobalAttributes, GlobalVariable, Module, ModuleSymbol};
 // pub mod aarch64;
@@ -11,6 +11,7 @@ pub use module::{FunctionMut, GlobalAttributes, GlobalVariable, Module, ModuleSy
 // pub mod codegen;
 mod function;
 pub mod pass {
+    pub mod cleanup;
     pub mod cse;
     pub mod gvn;
     pub mod inline;
@@ -22,7 +23,7 @@ pub mod pass {
     pub use crate::analysis::{FunctionPass, PassManager};
     pub use cse::Cse;
     pub use gvn::GVN;
-    pub use inline::{InlineConfig, Inliner};
+    // pub use inline::{InlineConfig, Inliner};
     pub use mem2reg::Mem2Reg;
     pub use remove_dead_block::RemoveDeadBlock;
     pub use sccp::Sccp;
