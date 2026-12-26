@@ -262,3 +262,32 @@ fn hoists_loop_invariants_and_leaves_potentially_trapping_ops_inside() {
     assert!(body.operations().eq([division, step]));
     f.verify().unwrap();
 }
+
+#[test]
+fn mutually_recursive_arguments_require_equal_initial_values() {
+    let ctx = Box::pin_with(Context::new()).unwrap();
+    let ty = ctx.i32_ty();
+    let entry = ctx.create_block();
+    let header = ctx.create_block();
+    let exit = ctx.create_block();
+    let cond = entry.append_argument(ctx.i1_ty()).value();
+    let x = entry.append_argument(ty).value();
+    let y = entry.append_argument(ty).value();
+    let [a, b, c, d] = std::array::from_fn(|_| header.append_argument(ty).value());
+    entry.set_terminator(Terminator::Branch(header.edge(&[x, x, x, y])));
+    header.set_terminator(Terminator::Conditional {
+        condition: cond,
+        yes: header.edge(&[b, a, d, c]),
+        no: exit.edge(&[]),
+    });
+    let diff = exit.append_binary(BinOp::Sub, c, d);
+    exit.set_terminator(Terminator::Return(Some(diff.result().value())));
+    let mut f = Function::new(ctx.symbol("swap"), ty, entry);
+    f.append_block(header);
+    f.append_block(exit);
+
+    GVN.run(&mut f);
+    assert!(a.use_empty() && b.use_empty());
+    assert!(diff.operands().map(|operand| operand.value()).eq([c, d]));
+    f.verify().unwrap();
+}

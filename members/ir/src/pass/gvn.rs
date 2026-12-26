@@ -17,118 +17,156 @@ type Number = usize;
 
 #[derive(PartialEq, Eq, Hash)]
 enum Expression<'c> {
+    Number(Number),
     Operation(OperationSignature<'c>, Vec<Number>),
     BlockArgument(BlockRef<'c>, Ty<'c>, Vec<Number>),
 }
 
-struct Numbering<'c> {
-    ids: HashMap<Value<'c>, Number>,
-    parents: Vec<Number>,
+struct ValueGraph<'c> {
+    values: Vec<Value<'c>>,
+    inputs: Vec<Vec<Number>>,
 }
 
+impl vanad_support::graph::Graph for ValueGraph<'_> {
+    type Node = Number;
+
+    fn successors(&self, node: Number) -> impl Iterator<Item = Number> + '_ {
+        self.inputs[node].iter().copied()
+    }
+}
+
+struct Numbering<'c> {
+    ids: HashMap<Value<'c>, Number>,
+    numbers: Vec<Number>,
+}
+
+const TOP: Number = usize::MAX;
+
 impl<'c> Numbering<'c> {
-    fn new(blocks: &[BlockRef<'c>]) -> Self {
-        let values = blocks.iter().flat_map(|block| {
-            block
-                .arguments()
-                .map(BlockArgument::value)
-                .chain(block.operations().map(|op| op.result().value()))
-        });
-        let ids: HashMap<_, _> = values.zip(0..).collect();
-        let parents = (0..ids.len()).collect();
-        Self { ids, parents }
-    }
-
-    fn number(&mut self, value: Value<'c>) -> Number {
-        let mut id = self.ids[&value];
-        while self.parents[id] != id {
-            self.parents[id] = self.parents[self.parents[id]];
-            id = self.parents[id];
-        }
-        id
-    }
-
-    fn merge(&mut self, value: Value<'c>, leader: Value<'c>) -> bool {
-        let lhs = self.number(value);
-        let rhs = self.number(leader);
-        if lhs == rhs {
-            return false;
-        }
-        self.parents[lhs.max(rhs)] = lhs.min(rhs);
-        true
-    }
-
-    fn solve(&mut self, dom: &DominatorTree<'c>, cfg: &CfgGraph<'_, 'c>) {
-        let mut expressions = HashMap::new();
-        loop {
-            let mut changed = false;
-            expressions.clear();
-            for &block in dom.reverse_post_order() {
-                if block != dom.root() {
-                    changed |= self.number_arguments(block, dom, cfg, &mut expressions);
-                }
-                for op in block.operations().filter(|op| op.is_cse_candidate()) {
-                    let mut operands: Vec<_> = op
-                        .operands()
-                        .map(|operand| self.number(operand.value()))
-                        .collect();
-                    if op.is_commutative() && operands.len() == 2 {
-                        operands.sort_unstable();
-                    }
-                    let result = op.result().value();
-                    let key = Expression::Operation(op.into(), operands);
-                    let leader = *expressions.entry(key).or_insert(result);
-                    changed |= self.merge(result, leader);
-                }
+    fn solve(dom: &DominatorTree<'c>, cfg: &CfgGraph<'_, 'c>) -> Self {
+        let values: Vec<_> = dom
+            .reverse_post_order()
+            .iter()
+            .flat_map(|block| {
+                block
+                    .arguments()
+                    .map(BlockArgument::value)
+                    .chain(block.operations().map(|op| op.result().value()))
+            })
+            .collect();
+        let ids: HashMap<_, _> = values.iter().copied().zip(0..).collect();
+        let mut inputs: Vec<Vec<_>> = values
+            .iter()
+            .map(|value| match value.def() {
+                crate::ValueDef::Argument(arg) if arg.block() != dom.root() => cfg
+                    .incoming_values(arg)
+                    .filter(|(edge, _)| dom.is_reachable(edge.source))
+                    .map(|(_, input)| ids[&input])
+                    .collect(),
+                crate::ValueDef::Result(result) if result.owner().is_cse_candidate() => result
+                    .owner()
+                    .operands()
+                    .map(|operand| ids[&operand.value()])
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        // The synthetic root also reaches unused definitions.
+        let root = values.len();
+        inputs.push((0..root).collect());
+        let graph = ValueGraph { values, inputs };
+        let mut numbering = Self {
+            ids,
+            numbers: vec![TOP; root],
+        };
+        let mut global = HashMap::new();
+        let mut local = HashMap::new();
+        // Edges point to definitions, so sink-first order solves dependencies first.
+        for component in vanad_support::graph::strongly_connected_components(&graph, root) {
+            let first = component[0];
+            if first == root {
+                continue;
             }
-            // Merges can change keys already seen, including values on backedges.
-            // Each changing round reduces the number of classes.
-            if !changed {
-                break;
+            if component.len() == 1 && !graph.inputs[first].contains(&first) {
+                numbering.numbers[first] = match numbering.expression(&graph, first) {
+                    Expression::Number(number) => number,
+                    key => *global.entry(key).or_insert(first),
+                };
+                continue;
             }
+
+            numbering.solve_cycle(&graph, &component, &mut global, &mut local);
         }
+        numbering
     }
 
-    fn number_arguments(
+    fn solve_cycle(
         &mut self,
-        block: BlockRef<'c>,
-        dom: &DominatorTree<'c>,
-        cfg: &CfgGraph<'_, 'c>,
-        expressions: &mut HashMap<Expression<'c>, Value<'c>>,
-    ) -> bool {
-        let mut changed = false;
-        for arg in block.arguments() {
-            let value = arg.value();
-            let incoming: Vec<_> = cfg
-                .incoming_values(arg)
-                .filter(|(edge, _)| dom.is_reachable(edge.source))
-                .map(|(_, input)| input)
-                .collect();
-            let numbers: Vec<_> = incoming.iter().map(|&input| self.number(input)).collect();
-
-            // A direct self input carries the previous value of this argument.
-            let mut other_inputs = incoming
-                .iter()
-                .copied()
-                .zip(numbers.iter().copied())
-                .filter(|&(input, _)| input != value);
-            if let Some((first, number)) = other_inputs.next()
-                && other_inputs.all(|(_, next)| next == number)
-            {
-                changed |= self.merge(value, first);
+        graph: &ValueGraph<'c>,
+        component: &[Number],
+        global: &mut HashMap<Expression<'c>, Number>,
+        local: &mut HashMap<Expression<'c>, Number>,
+    ) {
+        // Rebuild tentative keys each round. A changing backedge can split
+        // a class, so only publish expressions from a stable round.
+        for _ in 0..=2 * component.len() {
+            local.clear();
+            let mut changed = false;
+            for &id in component {
+                let number = match self.expression(graph, id) {
+                    Expression::Number(number) => number,
+                    key => match global.get(&key) {
+                        Some(&number) => number,
+                        None => *local.entry(key).or_insert(id),
+                    },
+                };
+                changed |= self.numbers[id] != number;
+                self.numbers[id] = number;
             }
-
-            // Keep edge order. In particular, two edges from the same source
-            // can supply different values to the same destination.
-            let key = Expression::BlockArgument(block, value.ty(), numbers);
-            let leader = *expressions.entry(key).or_insert(value);
-            changed |= self.merge(value, leader);
+            if !changed && component.iter().all(|&id| self.numbers[id] != TOP) {
+                global.extend(local.drain());
+                return;
+            }
         }
-        changed
+        // Tentative leaders can change non-monotonically. If the iteration
+        // budget runs out, discard all assumptions about this component.
+        for &id in component {
+            self.numbers[id] = id;
+        }
     }
 
-    fn eliminate(&mut self, dom: &DominatorTree<'c>) -> PreservedAnalyses {
-        let mut available = vec![None; self.parents.len()];
+    fn number(&self, value: Value<'c>) -> Number {
+        self.numbers[self.ids[&value]]
+    }
+
+    fn expression(&self, graph: &ValueGraph<'c>, id: Number) -> Expression<'c> {
+        let value = graph.values[id];
+        let mut inputs: Vec<_> = graph.inputs[id].iter().map(|&i| self.numbers[i]).collect();
+        if let Some(op) = value.get_defining_op() {
+            if !op.is_cse_candidate() {
+                return Expression::Number(id);
+            }
+            if op.is_commutative() && inputs.len() == 2 {
+                inputs.sort_unstable();
+            }
+            return Expression::Operation(op.into(), inputs);
+        }
+        if inputs.is_empty() {
+            return Expression::Number(id);
+        }
+        let mut known = inputs.iter().copied().filter(|&n| n != TOP);
+        let Some(first) = known.next() else {
+            return Expression::Number(TOP);
+        };
+        if known.all(|n| n == first) {
+            return Expression::Number(first);
+        }
+        // Preserve parallel edges in their original order.
+        Expression::BlockArgument(value.block(), value.ty(), inputs)
+    }
+
+    fn eliminate(&self, dom: &DominatorTree<'c>) -> PreservedAnalyses {
+        let mut available = vec![None; self.numbers.len()];
         let mut path = Vec::new();
         let mut work = vec![(dom.root(), 0)];
         let mut preserved = PreservedAnalyses::All;
@@ -163,11 +201,7 @@ impl<'c> Numbering<'c> {
         preserved
     }
 
-    fn hoist_shared(
-        &mut self,
-        dom: &DominatorTree<'c>,
-        motion: &motion::CodeMotion<'_, 'c>,
-    ) -> bool {
+    fn hoist_shared(&self, dom: &DominatorTree<'c>, motion: &motion::CodeMotion<'_, 'c>) -> bool {
         let mut by_number = HashMap::new();
         let mut groups = Vec::<Vec<_>>::new();
         for op in dom
@@ -210,8 +244,7 @@ impl FunctionPass for GVN {
     ) -> PreservedAnalyses {
         let cfg = analyses.cfg(f);
         let dom = analyses.dominator_tree(f);
-        let mut numbering = Numbering::new(dom.reverse_post_order());
-        numbering.solve(dom, &cfg.graph(f));
+        let numbering = Numbering::solve(dom, &cfg.graph(f));
         let mut preserved = numbering.eliminate(dom);
         let motion = motion::CodeMotion::new(dom, cfg);
         loop {
