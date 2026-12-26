@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use vanad_ir::{
+use crate::{
     BinOp, BlockRef, Constant, Function, IntPredicate, Op, OpKind, Terminator, Value, ValueDef,
     analysis::{ControlFlowGraph, FunctionAnalysisManager, PreservedAnalyses},
     pass::FunctionPass,

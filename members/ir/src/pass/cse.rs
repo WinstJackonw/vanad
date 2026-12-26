@@ -31,6 +31,16 @@ impl FunctionPass for Cse {
         f: &mut Function<'c>,
         analyses: &mut FunctionAnalysisManager<'c>,
     ) -> PreservedAnalyses {
+        Self::run_filtered(f, analyses, |_| true)
+    }
+}
+
+impl Cse {
+    pub(super) fn run_filtered<'c>(
+        f: &Function<'c>,
+        analyses: &FunctionAnalysisManager<'c>,
+        include: impl Fn(Op<'c>) -> bool,
+    ) -> PreservedAnalyses {
         let dom = analyses.dominator_tree(f);
         let mut available = HashSet::new();
         let mut path = Vec::new();
@@ -42,7 +52,7 @@ impl FunctionPass for Cse {
                 available.remove(&key);
             }
             for op in block.operations() {
-                if !op.is_cse_candidate() {
+                if !op.is_cse_candidate() || !include(op) {
                     continue;
                 }
                 let leader = available.get_or_insert(Key(op)).0;

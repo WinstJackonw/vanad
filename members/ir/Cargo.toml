@@ -10,8 +10,3 @@ hashbrown = { version = "0.17", default-features = false, features = [
   "default-hasher",
 ] }
 bumpalo = "3.20.4"
-llvm-bitcode = "0.4.2"
-
-[[bench]]
-name = "schedule"
-harness = false
